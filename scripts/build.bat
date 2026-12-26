@@ -268,6 +268,8 @@ if not exist "%RELEASE_DIR%\_internal\base_library.zip" goto :pack_missing
 if not exist "%RELEASE_DIR%\_internal\_tkinter.pyd" goto :pack_missing
 if not exist "%RELEASE_DIR%\_internal\tcl86t.dll" goto :pack_missing
 if not exist "%RELEASE_DIR%\_internal\_tcl_data" goto :pack_missing
+if not exist "%RELEASE_DIR%\docs\zh\help.md" goto :pack_missing
+if not exist "%RELEASE_DIR%\docs\en\help.md" goto :pack_missing
 if not exist "%RELEASE_DIR%\docs\zh\setup.md" goto :pack_missing
 if not exist "%RELEASE_DIR%\docs\en\setup.md" goto :pack_missing
 if not exist "%RELEASE_DIR%\_internal\%APPNAME%-taskbar.ico" goto :pack_missing

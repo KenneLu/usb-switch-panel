@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""单主开关控制中枢：多设备管理、双粒度并发锁、硬件护栏、状态持久化与事件广播。"""
+"""USB 开关控制中枢：多开关管理、双粒度并发锁、操作保护护栏、状态持久化与事件广播。"""
 from __future__ import annotations
 
 import copy
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from template import config_kit
+from template.i18n import t
 
 from drivers import DriverResult, SwitchDriver, get_driver
 from drivers.serial_ch340 import DEFAULT_BAUD, DEFAULT_IO_TIMEOUT_S, DEFAULT_READ_WAIT_S, is_pid_alive
@@ -34,7 +35,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": 2,
     "language": "auto",
     "active_device_id": "default",
-    "manual_lock": False,
     "start_tunnels_on_launch": False,
     "quit_stop_tunnels": False,
     "tunnel_probe_interval_sec": 60,
@@ -47,7 +47,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "devices": [
         {
             "id": "default",
-            "name": "USB Switch",
+            "name": "",
             "driver": "serial_ch340_4b",
             "options": dict(DEFAULT_SERIAL_OPTIONS),
             "guard": dict(DEFAULT_DEVICE_GUARD),
@@ -67,9 +67,16 @@ FORBIDDEN_CONFIG_KEYS = (
 )
 
 
+_DEFAULT_PLACEHOLDER_NAMES = ("", "USB Switch", "USB 开关")
+
+
 def _normalize_device(raw: dict[str, Any], index: int) -> dict[str, Any]:
     dev_id = str(raw.get("id") or f"dev-{index + 1}").strip() or f"dev-{index + 1}"
-    name = str(raw.get("name") or dev_id).strip() or dev_id
+    raw_name = str(raw.get("name") or "").strip()
+    if dev_id == "default" and raw_name in _DEFAULT_PLACEHOLDER_NAMES:
+        name = ""
+    else:
+        name = raw_name or dev_id
     driver = str(raw.get("driver") or "serial_ch340_4b").strip() or "serial_ch340_4b"
     raw_opts = raw.get("options") if isinstance(raw.get("options"), dict) else {}
     opts = copy.deepcopy(raw_opts)
@@ -121,8 +128,6 @@ def normalize_config(raw: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if "language" in src and str(src["language"]).strip():
         cfg["language"] = str(src["language"]).strip()
-    if "manual_lock" in src:
-        cfg["manual_lock"] = bool(src["manual_lock"])
     if "start_tunnels_on_launch" in src:
         cfg["start_tunnels_on_launch"] = bool(src["start_tunnels_on_launch"])
     if "quit_stop_tunnels" in src:
@@ -156,7 +161,10 @@ def normalize_config(raw: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
         for idx, item in enumerate(raw_devices):
             if not isinstance(item, dict):
                 continue
+            raw_item_name = str(item.get("name") or "").strip()
             dev = _normalize_device(item, idx)
+            if dev["id"] == "default" and raw_item_name != dev["name"]:
+                migrated = True
             if dev["id"] in seen_ids:
                 dev["id"] = f"{dev['id']}-{idx + 1}"
             seen_ids.add(dev["id"])
@@ -218,12 +226,8 @@ def save_app_config(config_path: Path | str, cfg: dict[str, Any]) -> Path:
     )
 
 
-def _is_external_source(source: str) -> bool:
-    return (source or "").strip().lower().startswith("mcp")
-
-
 class SwitchManager:
-    """单主开关控制中枢：串行硬件访问、硬件保护护栏、状态广播与持久化。"""
+    """USB 开关控制中枢：串行硬件访问、操作保护护栏、状态广播与持久化。"""
 
     def __init__(
         self,
@@ -372,19 +376,6 @@ class SwitchManager:
         self._emit_change()
         return copy.deepcopy(normalized)
 
-    def set_manual_lock(self, locked: bool, *, persist: bool = True) -> bool:
-        with self._state_lock:
-            self._config["manual_lock"] = bool(locked)
-            cfg_copy = copy.deepcopy(self._config)
-        if persist and self._config_path is not None:
-            save_app_config(self._config_path, cfg_copy)
-        self._emit_change()
-        return bool(locked)
-
-    def is_manual_locked(self) -> bool:
-        with self._state_lock:
-            return bool(self._config.get("manual_lock", False))
-
     def set_active_device(self, device_id: str, *, persist: bool = True) -> bool:
         with self._state_lock:
             if not any(d["id"] == device_id for d in self._config["devices"]):
@@ -479,7 +470,6 @@ class SwitchManager:
             "stuck_pid": st.get("stuck_pid"),
             "error_code": st.get("error_code", ""),
             "error_message": st.get("error_message", ""),
-            "manual_lock": bool(self._config.get("manual_lock", False)),
             "is_active": dev["id"] == self._config.get("active_device_id"),
         }
 
@@ -489,18 +479,17 @@ class SwitchManager:
         with self._state_lock:
             dev = self._find_device_locked(device_id)
             if dev is None:
-                return {"device_id": "", "status": "unknown", "manual_lock": bool(self._config.get("manual_lock", False))}
+                return {"device_id": "", "status": "unknown"}
             return self._device_snapshot_locked(dev, now)
 
     def list_devices(self) -> dict[str, Any]:
-        """返回全部设备列表与当前状态快照。"""
+        """返回全部开关列表与当前状态快照。"""
         now = self._now_fn()
         with self._state_lock:
             devices = [self._device_snapshot_locked(dev, now) for dev in self._config["devices"]]
             return {
                 "ok": True,
                 "active_device_id": self._config.get("active_device_id", ""),
-                "manual_lock": bool(self._config.get("manual_lock", False)),
                 "devices": devices,
             }
 
@@ -790,18 +779,7 @@ class SwitchManager:
                 "state": snap["raw_status"],
                 "raw_tx": snap["last_cmd"],
                 "raw_rx": snap["last_rx"],
-                "manual_lock": snap["manual_lock"],
                 "cooldown_remaining_s": snap["cooldown_remaining_s"],
-            }
-
-        # 1. 人工锁定仅拦外部 MCP 写操作
-        if is_mutating and _is_external_source(source) and self.is_manual_locked():
-            return {
-                "ok": False,
-                "action": act,
-                "device_id": dev_id,
-                "error_code": "MANUAL_LOCKED",
-                "error": "控制面板已开启人工锁定，已拒绝外部 MCP 写操作；如需自动化控制请先在面板解锁",
             }
 
         try:
@@ -822,7 +800,7 @@ class SwitchManager:
             if stuck_err is not None:
                 return stuck_err
 
-            # 2. 限频检查（cycle 提前预检 2 次配额，绝不断电后才拒绝上电）
+            # 1. 限频检查（cycle 提前预检 2 次配额，避免关闭后配额不足无法重开）
             needed_ops = 2 if act == "cycle" else (1 if is_mutating else 0)
             if needed_ops > 0 and not force:
                 with self._state_lock:
@@ -840,12 +818,12 @@ class SwitchManager:
                         "max_ops_in_window": guard["max_ops_in_window"],
                         "window_s": guard["window_s"],
                         "error": (
-                            f"触发防高频保护：最近 {int(guard['window_s'])}s 内已执行 {len(history)} 次通断操作，"
+                            f"触发防高频保护：最近 {int(guard['window_s'])}s 内已执行 {len(history)} 次开关操作，"
                             f"本次动作需 {needed_ops} 次配额（上限 {guard['max_ops_in_window']} 次）"
                         ),
                     }
 
-            # 3. 冷却检查与等待
+            # 2. 冷却检查与等待
             waited_s = 0.0
             if is_mutating and not force:
                 check_action = "off" if act == "cycle" else act
@@ -861,7 +839,7 @@ class SwitchManager:
                             "wait_s": round(need_wait, 2),
                             "error": f"距上次操作冷却不足，还需等待 {need_wait:.1f}s",
                         }
-                    if not self._sleep_interruptible(need_wait, dev_id, "冷却等待"):
+                    if not self._sleep_interruptible(need_wait, dev_id, t("busy_cooldown")):
                         with self._state_lock:
                             self._device_states[dev_id]["busy"] = False
                             self._device_states[dev_id]["busy_detail"] = ""
@@ -940,7 +918,7 @@ class SwitchManager:
         with self._state_lock:
             st = self._device_states[dev_id]
             st["busy"] = True
-            st["busy_detail"] = "断电中…"
+            st["busy_detail"] = t("busy_closing")
         self._emit_change(dev_id)
 
         res_off = drv.set_power(opts, False)
@@ -960,7 +938,7 @@ class SwitchManager:
             return payload
 
         if effective_wait > 0.0:
-            if not self._sleep_interruptible(effective_wait, dev_id, "断电放电"):
+            if not self._sleep_interruptible(effective_wait, dev_id, t("busy_waiting")):
                 with self._state_lock:
                     self._device_states[dev_id]["busy"] = False
                     self._device_states[dev_id]["busy_detail"] = ""
@@ -969,7 +947,7 @@ class SwitchManager:
         with self._state_lock:
             st = self._device_states[dev_id]
             st["busy"] = True
-            st["busy_detail"] = "重新上电…"
+            st["busy_detail"] = t("busy_opening")
         self._emit_change(dev_id)
 
         res_on = drv.set_power(opts, True)

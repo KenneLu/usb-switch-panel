@@ -30,8 +30,6 @@ WHITE = (230, 237, 243)
 DIM = (112, 128, 152)
 DARK_TEXT = (203, 213, 225)
 DISABLED = (71, 85, 105)
-AMBER_BG = (66, 42, 10)
-AMBER_BORDER = (245, 158, 11)
 
 STATE_COLOR = {
     "on": GREEN,
@@ -58,7 +56,7 @@ LOGICAL_BUTTONS: dict[str, tuple[int, int, int, int]] = {
     "refresh": (376, 362, 512, 418),
     "port": (28, 430, 256, 472),
     "probe": (272, 430, 512, 472),
-    "lock": (28, 484, 256, 524),
+    "help": (28, 484, 256, 524),
     "settings": (272, 484, 512, 524),
 }
 
@@ -291,7 +289,6 @@ def render_panel(
     cooldown_s: float = 0.0,
     mcp_info: dict[str, Any] | None = None,
     tunnel_info: dict[str, Any] | None = None,
-    manual_lock: bool = False,
     message: str = "",
     busy: bool = False,
     hover: str | None = None,
@@ -306,7 +303,7 @@ def render_panel(
     d = ImageDraw.Draw(img)
 
     # 1. 顶栏
-    title = device_name or t("panel_title")
+    title = (device_name or "").strip() or t("default_switch_name")
     subtitle = t("panel_subtitle_serial") if "ch340" in (driver_name or "ch340").lower() else t("panel_subtitle_generic")
 
     chip_state = t(f"chip_{status}" if status in STATE_COLOR else "chip_unknown")
@@ -474,15 +471,12 @@ def render_panel(
         hover == "probe" and not disabled, s,
     )
 
-    # 6. 辅助行 2：人工锁定 + 设置/接入
+    # 6. 辅助行 2：帮助 + 设置（左右对称）
     _draw_button(
-        d, button_rect("lock", s),
-        t("btn_lock_on") if manual_lock else t("btn_lock_off"), "",
-        AMBER_BG if manual_lock else PANEL,
-        AMBER_BORDER if manual_lock else BORDER,
-        AMBER_BORDER if manual_lock else DARK_TEXT, DIM,
-        _font("ui_b" if manual_lock else "ui", 12 * s), _font("ui", 9 * s),
-        hover == "lock", s,
+        d, button_rect("help", s), t("btn_help"), "",
+        PANEL, BORDER, WHITE, DIM,
+        _font("ui", 12 * s), _font("ui", 9 * s),
+        hover == "help", s,
     )
     _draw_button(
         d, button_rect("settings", s), t("btn_settings"), "",

@@ -32,10 +32,11 @@ class TestPanelAndUi(unittest.TestCase):
                 cooldown_s=3.5,
                 mcp_info={"running": True, "port": 23380},
                 tunnel_info={"online": 1, "total": 2},
-                manual_lock=True,
                 scale=sc,
             )
             self.assertEqual(img.size, panel_render.panel_size(sc))
+            self.assertIn("help", panel_render.LOGICAL_BUTTONS)
+            self.assertNotIn("lock", panel_render.LOGICAL_BUTTONS)
             for name in panel_render.LOGICAL_BUTTONS:
                 x1, y1, x2, y2 = panel_render.button_rect(name, sc)
                 self.assertEqual(panel_render.hit_test((x1 + x2) // 2, (y1 + y2) // 2, sc), name)
@@ -115,7 +116,6 @@ class TestPanelAndUi(unittest.TestCase):
                 cooldown_s=2.5,
                 mcp_info={"running": True, "port": 23380},
                 tunnel_info={"online": 0, "total": 1},
-                manual_lock=False,
                 scale=1.0,
             )
             panel_render.render_panel(
@@ -158,6 +158,9 @@ class TestPanelAndUi(unittest.TestCase):
                 self.port = int(port)
                 self.auth = bool(auth_enabled)
                 return True, f"listening on 127.0.0.1:{self.port}"
+
+            def stop(self):
+                order.append("stop")
 
         class _FakeTunnels:
             def __init__(self) -> None:
@@ -218,9 +221,106 @@ class TestPanelAndUi(unittest.TestCase):
                 self.assertEqual(order, ["restart:23381", "save:23381"])
                 self.assertTrue(done.wait(timeout=3.0))
                 self.assertEqual(ftun.events, ["disconnect:VM1", "connect:VM1"])
+
+                # 取消勾选「启用 MCP 服务」-> 调用 mcp_server.stop() 并持久化 enabled=False
+                order.clear()
+                sw.mcp_enabled_var.set(False)
+                sw._apply_mcp()
+                self.assertEqual(order[0], "stop")
+                self.assertFalse(mgr.get_config()["mcp"]["enabled"])
+
+                # 重新勾选「启用 MCP 服务」-> 重新启动 MCP 并持久化 enabled=True
+                order.clear()
+                sw.mcp_enabled_var.set(True)
+                sw._apply_mcp()
+                self.assertEqual(order, ["restart:23381", "save:23381"])
+                self.assertTrue(mgr.get_config()["mcp"]["enabled"])
                 sw.close()
             finally:
                 root.destroy()
+
+    def test_port_menu_toggle_debounce_prevents_flicker_reopen(self) -> None:
+        import time
+
+        class _FakeWin:
+            def __init__(self) -> None:
+                self.alive = True
+
+            def winfo_exists(self) -> bool:
+                return self.alive
+
+            def destroy(self) -> None:
+                self.alive = False
+
+        with _cleanup.scratch("port-menu-debounce") as td:
+            root_dir = Path(td)
+            app = app_main.SwitchPanelApp(
+                log=lambda *_a: None,
+                open_log_dir=lambda: None,
+                start_minimized=True,
+                config_path=root_dir / "config.json",
+                state_path=root_dir / "state.json",
+                token_path=root_dir / "mcp.token",
+                runtime_path=root_dir / "runtime.json",
+            )
+            opened = {"count": 0}
+
+            def _fake_open() -> None:
+                opened["count"] += 1
+                app._port_menu_win = _FakeWin()
+
+            app._open_port_menu = _fake_open  # type: ignore[method-assign]
+
+            # 1. 首次点击 -> 打开
+            app._toggle_port_menu()
+            self.assertEqual(opened["count"], 1)
+            self.assertIsNotNone(app._port_menu_win)
+
+            # 2. 模拟第二次点击触发的 <FocusOut> 先关闭弹窗，20ms 内 Canvas <Button-1> 到达 -> 不得重弹
+            app._close_port_menu(from_focusout=True)
+            self.assertIsNone(app._port_menu_win)
+            time.sleep(0.02)
+            app._toggle_port_menu()
+            self.assertEqual(opened["count"], 1)
+            self.assertIsNone(app._port_menu_win)
+
+            # 3. 超过 250ms 后再次点击 -> 正常弹出
+            app._port_menu_focusout_at = time.monotonic() - 0.30
+            app._toggle_port_menu()
+            self.assertEqual(opened["count"], 2)
+            self.assertIsNotNone(app._port_menu_win)
+
+            # 4. 选中端口关闭（from_focusout=False）后立即再次点击 -> 正常弹出，不被误吞
+            app._close_port_menu(from_focusout=False)
+            app._toggle_port_menu()
+            self.assertEqual(opened["count"], 3)
+            self.assertIsNotNone(app._port_menu_win)
+
+            # 5. 窗口仍存活（未先 FocusOut）时再次点击 -> 直接关闭不重开
+            app._toggle_port_menu()
+            self.assertEqual(opened["count"], 3)
+            self.assertIsNone(app._port_menu_win)
+
+    def test_help_window_two_tabs_and_port_substitution(self) -> None:
+        import tkinter as tk
+        from settings_ui import HelpWindow
+        from template.i18n import i18n
+
+        i18n.init("zh")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            hw = HelpWindow(root, docs_dir=ROOT / "docs", mcp_port=24444, initial_tab=0)
+            root.update_idletasks()
+            self.assertEqual(hw.verify_widgets(), [])
+            guide_txt = hw.guide_text.get("1.0", "end-1c")
+            setup_txt = hw.integration_text.get("1.0", "end-1c")
+            self.assertIn("快速上手", guide_txt)
+            self.assertNotIn("## ", guide_txt)
+            self.assertIn("127.0.0.1:24444", setup_txt)
+            hw.close()
+        finally:
+            root.destroy()
 
     def test_ui_check_builds_panel_and_four_tab_settings_cleanly(self) -> None:
         rc = app_main.cmd_ui_check()

@@ -139,17 +139,28 @@ class TestMcpHttpServer(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body)["result"], {})
 
-                # 3. tools/list 必须暴露全部 6 个工具
+                # 3. tools/list 必须暴露全部 6 个工具且描述不含电源/锁定耦合词
                 code, _, body = _raw_http(
                     port, "POST", "/mcp",
                     headers={"Content-Type": "application/json"},
                     body=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}).encode("utf-8"),
                 )
-                tool_names = {item["name"] for item in json.loads(body)["result"]["tools"]}
+                tools_list = json.loads(body)["result"]["tools"]
+                tool_names = {item["name"] for item in tools_list}
                 self.assertEqual(
                     tool_names,
                     {"switch_list_devices", "switch_status", "switch_on", "switch_off", "switch_toggle", "switch_cycle"},
                 )
+                joined_desc = " ".join(json.dumps(item, ensure_ascii=False) for item in tools_list).lower()
+                for forbidden in ("power", "vbus", "discharge", "manual lock", "manual_lock"):
+                    self.assertNotIn(forbidden, joined_desc)
+
+                # 3b. /healthz 正常返回且不含 manual_lock 字段
+                code_h, _, body_h = _raw_http(port, "GET", "/healthz")
+                self.assertEqual(code_h, 200)
+                health_obj = json.loads(body_h)
+                self.assertTrue(health_obj["ok"])
+                self.assertNotIn("manual_lock", health_obj)
 
                 # 4. tools/call switch_on 成功
                 code, _, body = _raw_http(
@@ -164,23 +175,21 @@ class TestMcpHttpServer(unittest.TestCase):
                 self.assertFalse(res4["isError"])
                 self.assertEqual(res4["structuredContent"]["state"], "on")
 
-                # 5. 开启人工锁定后调用 switch_off -> HTTP 200 + isError=True + MANUAL_LOCKED
-                mgr.set_manual_lock(True, persist=False)
+                # 5. 业务拒绝（PORT_MISMATCH）-> HTTP 200 + isError=True + structuredContent.error_code
                 code, _, body = _raw_http(
                     port, "POST", "/mcp",
                     headers={"Content-Type": "application/json"},
                     body=json.dumps({
                         "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                        "params": {"name": "switch_off", "arguments": {}},
+                        "params": {"name": "switch_off", "arguments": {"port": "UNBOUND-99"}},
                     }).encode("utf-8"),
                 )
                 self.assertEqual(code, 200)
                 res5 = json.loads(body)["result"]
                 self.assertTrue(res5["isError"])
-                self.assertEqual(res5["structuredContent"]["error_code"], "MANUAL_LOCKED")
+                self.assertEqual(res5["structuredContent"]["error_code"], "PORT_MISMATCH")
 
                 # 5b. switch_cycle 非法 wait_s 防呆校验 -> HTTP 200 + isError=True + INVALID_ARGS
-                mgr.set_manual_lock(False, persist=False)
                 for bad_wait in ("not-a-number", -1.0, 999.0, True, "Infinity", "NaN"):
                     code, _, body = _raw_http(
                         port, "POST", "/mcp",
@@ -249,11 +258,13 @@ class TestMcpHttpServer(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
 
-                # 端口冲突不崩溃
+                # 端口冲突不崩溃，stop() 后清空 last_error
                 conflict_srv = McpHttpServer(_mgr, port=port)
                 ok_c, err_c = conflict_srv.start()
                 self.assertFalse(ok_c)
                 self.assertIn(str(port), err_c)
+                conflict_srv.stop()
+                self.assertEqual(conflict_srv.status_snapshot()["last_error"], "")
 
                 # 热重启切换新端口
                 ok_r, _ = srv.restart(port=0, auth_enabled=False)

@@ -1,15 +1,19 @@
-# USB 开关面板 MCP 接入指南
+# MCP 与 VM 隧道接入指南
 
-USB 开关面板（`usb-switch-panel`）作为 Windows 宿主机上唯一访问开关硬件的单主控制中枢，内置标准 **Streamable HTTP MCP** 服务，并支持通过 SSH 反向隧道将控制能力安全透传给 Linux 虚拟机内的 Agent 与自动化脚本。
+USB 开关面板内置标准 **Streamable HTTP MCP** 服务，并支持管理 SSH 反向隧道。开启后，Windows 本机或 Linux 虚拟机内的 AI Agent 与自动化脚本都可以通过同一接口查询和控制开关，无需直接争抢串口。
 
-## 1. 服务默认端点
+## 1. 服务开关与默认端点
 
-- **Windows 宿主机 MCP 端点**：`http://127.0.0.1:23380/mcp`
+在「设置 → MCP 服务与接入」中可随时勾选或取消「启用 MCP 服务」，也可按需修改监听端口。
+
+- **Windows 本机 MCP 端点**：`http://127.0.0.1:23380/mcp`
 - **Windows 健康检查端点**：`http://127.0.0.1:23380/healthz`
 - **Linux 虚拟机反向隧道默认端点**：`http://127.0.0.1:22380/mcp`
-- **运行态发现文件**：`%LOCALAPPDATA%\usb-switch-panel\runtime.json`（含当前 PID 与监听端口，不含 Token）
+- **本机运行发现文件**：`%LOCALAPPDATA%\usb-switch-panel\runtime.json`（记录当前 PID 与监听端口，不含 Token）
 
-## 2. Windows 本机 MCP 客户端配置示例
+## 2. Windows 本机 MCP 接入
+
+将以下片段加入你的 MCP 客户端配置（也可在「设置 → MCP 服务与接入」中点击「复制 Windows MCP 配置」一键复制）：
 
 ```json
 {
@@ -21,7 +25,7 @@ USB 开关面板（`usb-switch-panel`）作为 Windows 宿主机上唯一访问�
 }
 ```
 
-如在「设置 → MCP 服务与接入」中开启了 Bearer Token 认证，请在请求头中附加 Token（Token 独立存储于 `%LOCALAPPDATA%\usb-switch-panel\mcp.token`）：
+若启用了 Bearer Token 认证，请在请求头中附加 Token。Token 独立保存在 `%LOCALAPPDATA%\usb-switch-panel\mcp.token`，不会写入 `config.json` 或 `runtime.json`：
 
 ```json
 {
@@ -36,17 +40,17 @@ USB 开关面板（`usb-switch-panel`）作为 Windows 宿主机上唯一访问�
 }
 ```
 
-## 3. Linux 虚拟机接入（经 SSH 反向隧道）
+## 3. Linux 虚拟机接入（SSH 反向隧道）
 
-1. 在「设置 → VM 隧道」新增虚拟机目标（用户名、主机地址、SSH 端口、私钥路径、远端转发端口默认 `22380`）并点击「立即连接」。
-   - **私钥带口令提示**：`ssh` 以非交互 `BatchMode=yes` 运行，若私钥设置了口令，请先在 Windows 终端执行 `ssh-add <私钥路径>` 将私钥载入 Windows OpenSSH Agent。
-2. 虚拟机内验证隧道健康：
+1. 打开「设置 → VM 隧道」，新增虚拟机目标并填写用户名、主机地址、SSH 端口、可选私钥路径与远端转发端口（默认 `22380`），保存后点击「立即连接」。
+2. 如果私钥设置了口令，由于后台 `ssh` 以非交互 `BatchMode=yes` 运行，请先在 Windows 终端执行 `ssh-add <私钥路径>` 将私钥载入 Windows OpenSSH Agent。
+3. 在虚拟机终端中验证隧道连通性：
 
 ```bash
 curl -sf http://127.0.0.1:22380/healthz
 ```
 
-3. 虚拟机内 MCP 客户端配置：
+4. 在虚拟机内的 MCP 客户端中填入反向转发地址（也可在设置页点击「复制 VM MCP 配置」）：
 
 ```json
 {
@@ -58,19 +62,19 @@ curl -sf http://127.0.0.1:22380/healthz
 }
 ```
 
-## 4. 暴露的 MCP 工具列表
+## 4. 可用的 MCP 工具
 
-| 工具名 | 作用 | 关键参数 |
+| 工具名 | 说明 | 常用参数 |
 |---|---|---|
-| `switch_list_devices` | 列出所有已配置开关、当前状态、冷却剩余秒数与人工锁定状态 | 无 |
-| `switch_status` | 查询通断状态（只读，不受限频限制） | `device_id?`, `port?`, `refresh?=true`, `caller?` |
-| `switch_on` | 打开电源（受冷却与限频护栏保护） | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
-| `switch_off` | 关闭电源 | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
-| `switch_toggle` | 翻转通断状态 | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
-| `switch_cycle` | 安全断电重启（先预检双配额，断电 → 放电等待 → 上电） | `device_id?`, `port?`, `wait_s?=12`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_list_devices` | 列出所有已配置开关、当前活动项、缓存状态与剩余冷却秒数 | 无 |
+| `switch_status` | 查询开关当前状态（只读，不受限频限制） | `device_id?`, `port?`, `refresh?=true`, `caller?` |
+| `switch_on` | 打开指定开关（受操作间隔与次数护栏保护） | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_off` | 关闭指定开关 | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_toggle` | 翻转开关当前状态 | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_cycle` | 执行先关后开循环（先预检 2 次配额，关闭后等待再开启） | `device_id?`, `port?`, `wait_s?=12`, `auto_wait?=true`, `force?=false`, `caller?` |
 
-## 5. 安全护栏说明
+## 5. 访问安全说明
 
-- **本机环回隔离**：服务仅监听 `127.0.0.1`，且强制校验 `Host` 与 `Origin` 请求头，拦截跨站与 DNS 重绑定访问。
-- **人工锁定**：在控制面板开启「人工锁定」后，所有外部 MCP 写指令将返回 `error_code="MANUAL_LOCKED"`，只读查询仍放行。
-- **硬件防挂死**：串口驱动禁用 `FlushFileBuffers` 并以独立子进程 5 秒硬超时隔离；若遇驱动阻塞，请检查虚拟机 USB 弹窗或拔插适配器 3 秒恢复。
+- **仅限本机回环**：服务固定监听 `127.0.0.1`，不向局域网暴露，并强制校验 `Host` 与 `Origin` 请求头。
+- **可选身份校验**：若需要区分本机调用方权限，可在设置页启用 Bearer Token 认证并随时轮换 Token。
+- **独立超时隔离**：串口通信在独立子进程中受 5 秒超时保护；若适配器阻塞，MCP 请求会明确返回 `IO_TIMEOUT` 或 `IO_STUCK` 错误码，不会导致服务无响应。

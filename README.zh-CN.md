@@ -1,17 +1,17 @@
-# USB 开关面板（v1.0.0）
+# USB 开关面板（v1.0.1）
 
-[English](README.md) | [MCP 接入指南](docs/zh/setup.md) | [更新日志](CHANGELOG.md)
+[English](README.md) | [使用说明](docs/zh/help.md) | [MCP 接入指南](docs/zh/setup.md) | [更新日志](CHANGELOG.md)
 
-**USB 开关面板**（`usb-switch-panel`）是一款常驻 Windows 系统托盘的单主程控开关代理工具，内置标准 **Streamable HTTP MCP** 服务、**VM 虚拟机 SSH 反向隧道**管理、可扩展硬件驱动抽象层以及工业风深色快捷控制面板。
+**USB 开关面板**（`usb-switch-panel`）是一款常驻 Windows 系统托盘的 USB 程控开关工具，内置标准 **Streamable HTTP MCP** 服务、**VM 虚拟机 SSH 反向隧道**管理、可扩展硬件驱动层、快捷控制面板以及内置双语帮助文档。
 
 ## 核心能力
 
-- **单主代理、彻底消除串口抢占**：作为宿主机上唯一访问硬件开关的中枢，统一服务托盘面板、Windows 本机 MCP 客户端与 Linux 虚拟机客户端，任何来源的操作都会实时同步托盘图标与界面状态。
-- **可扩展驱动抽象层（`src/drivers/`）**：传输协议无关的 `SwitchDriver` 抽象接口。内置加固版 `serial_ch340_4b` 驱动（9600 8N1 四字节裸帧、禁用 `FlushFileBuffers`、独立短生命周期工作子进程 5 秒硬超时围栏、带进程创建时间校验的 `stuck_pid` 防 OS PID 复用误判）与离线 `mock` 仿真测试驱动；后续新增 Wi-Fi / 蓝牙开关仅需注册新驱动模块。
-- **内置 Streamable HTTP MCP 服务**：仅监听 `127.0.0.1:23380`（可配置），强制校验 `Host` / `Origin` / `Content-Type` 与 1 MiB 请求体上限；支持可选 Bearer Token 认证（独立存储于 `mcp.token`，绝不进入 `config.json` 或日志）；提供 `/healthz` 探活与 6 个标准开关工具（`switch_list_devices`、`switch_status`、`switch_on`、`switch_off`、`switch_toggle`、`switch_cycle`）。
+- **统一控制、按需通信**：仅在操作开关或收到外部请求时短暂打开串口并在完成后立即释放，实时同步托盘图标、桌面面板、Windows 本机 MCP 客户端与 Linux 虚拟机客户端的状态。
+- **可扩展驱动抽象层（`src/drivers/`）**：传输协议无关的 `SwitchDriver` 抽象接口。内置加固版 `serial_ch340_4b` 驱动（9600 8N1 四字节指令、禁用 `FlushFileBuffers`、独立短生命周期工作子进程 5 秒硬超时围栏、带进程创建时间校验的 `stuck_pid` 防 OS PID 复用误判）与离线 `mock` 仿真测试驱动；后续新增 Wi-Fi / 蓝牙开关仅需注册新驱动模块。
+- **内置 Streamable HTTP MCP 服务**：可在设置页随时启用或停用，固定监听 `127.0.0.1:23380`（可配置），强制校验 `Host` / `Origin` / `Content-Type` 与 1 MiB 请求体上限；支持可选 Bearer Token 认证（独立存储于 `mcp.token`，绝不进入 `config.json` 或日志）；提供 `/healthz` 探活与 6 个标准开关工具（`switch_list_devices`、`switch_status`、`switch_on`、`switch_off`、`switch_toggle`、`switch_cycle`）。
 - **VM 虚拟机 SSH 反向隧道**：复用 `template.tunnel_kit`，将宿主机开关 MCP 安全映射至虚拟机（默认 `127.0.0.1:22380`），具备三层健康探活、指数退避自愈及逐参数精确匹配的有界停止（绝不误杀同机其他 SSH 隧道）。
-- **完备硬件安全护栏**：轻量状态锁与每物理设备操作锁分离（长 `cycle` 不阻塞面板与 `/healthz`）、5 秒最小操作间隔、10 秒断电放电保护、10 分钟滑动窗口限频（`switch_cycle` 发 `off` 前预检 2 次配额）、跨重启持久化 `switch_state.json`，以及面板一键「人工锁定」（拦截外部 MCP 写操作）。
-- **完整托盘工具治理**：单实例重复启动静默唤醒面板、开机自启自愈、中英双语即时切换、临时目录四层清理、`logs/crash/` 独立崩溃日志以及基于 GitHub Releases + SHA-256 校验的三段式在线更新。
+- **操作安全护栏**：轻量状态锁与每物理开关操作锁分离（长 `cycle` 不阻塞面板与 `/healthz`）、5 秒最小操作间隔、10 秒关后再开间隔、10 分钟滑动窗口限频（`switch_cycle` 发 `off` 前预检 2 次配额），以及跨重启持久化 `switch_state.json`。
+- **完整托盘工具治理**：单实例重复启动静默唤醒面板、开机自启自愈、内置双标签帮助窗口（使用说明 + MCP 与 VM 隧道接入）、中英双语即时切换、临时目录四层清理、`logs/crash/` 独立崩溃日志以及基于 GitHub Releases + SHA-256 校验的三段式在线更新。
 
 ## 安装与使用
 
@@ -71,6 +71,6 @@ build.bat release norun nopause
 | 外部服务托管（`service_link`） | N/A | MCP HTTP 服务为进程内线程随托盘启停，无独立外部守护进程需收养 | 未来拆出独立无界面后台服务时再接入 |
 | 项目工作区 | N/A | 面向宿主机连接的物理开关设备，无按项目划分的工作区概念 | 未来引入项目级硬件配置文件时再评估 |
 | 标准输入输出 MCP（`mcp_kit`） | N/A | 需同时服务 Windows 多客户端与 VM 反向隧道，采用服务型 Streamable HTTP MCP（`src/mcp_http_server.py`） | 未来需无界面纯 CLI stdio MCP 模式时再评估 |
-| `docs/` 目录 | adopt | 随包分发中英双语接入文档并支持设置页内阅读 | 已启用 |
+| `docs/` 目录 | adopt | 随包分发中英双语使用说明与接入文档并内置于帮助窗口 | 已启用 |
 | `skills/` 目录 | N/A | 开关能力直接以标准 MCP 工具暴露，无需额外运行期技能脚本包 | 未来需面向宿主 Agent 分发专用编排技能时再增设 |
 | 打包 exe | adopt | PyInstaller onedir `--noconsole`，路径稳定无版本、版本写入 PE 文件属性 | 已启用 |

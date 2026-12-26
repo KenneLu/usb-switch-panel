@@ -142,12 +142,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "switch_list_devices",
-            "description": "List all configured switch devices, active device, cached states, cooldowns, and manual lock flag.",
+            "description": "List all configured USB switches, active switch, cached states, and remaining cooldowns.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
             "name": "switch_status",
-            "description": "Query the current power state of a switch device (on/off). Read-only and exempt from rate limits.",
+            "description": "Query the current on/off state of a USB switch. Read-only and exempt from rate limits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -159,27 +159,27 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "switch_on",
-            "description": "Turn power ON for the target switch device with cooldown and safety guards.",
+            "description": "Turn the target USB switch ON with interval and rate guards.",
             "inputSchema": {"type": "object", "properties": common_write, "additionalProperties": False},
         },
         {
             "name": "switch_off",
-            "description": "Turn power OFF for the target switch device with cooldown and safety guards.",
+            "description": "Turn the target USB switch OFF with interval and rate guards.",
             "inputSchema": {"type": "object", "properties": common_write, "additionalProperties": False},
         },
         {
             "name": "switch_toggle",
-            "description": "Toggle power state for the target switch device.",
+            "description": "Toggle the on/off state of the target USB switch.",
             "inputSchema": {"type": "object", "properties": common_write, "additionalProperties": False},
         },
         {
             "name": "switch_cycle",
-            "description": "Safely power-cycle a switch device (OFF -> discharge wait -> ON) with dual-quota pre-check.",
+            "description": "Safely run an OFF -> wait -> ON switch cycle with dual-quota pre-check.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     **common_write,
-                    "wait_s": {"type": "number", "default": 12.0, "minimum": 0.0, "description": "Discharge wait duration in seconds (clamped to off_to_on_min_s unless force=true)."},
+                    "wait_s": {"type": "number", "default": 12.0, "minimum": 0.0, "description": "Wait duration in seconds between OFF and ON (clamped to off_to_on_min_s unless force=true)."},
                 },
                 "additionalProperties": False,
             },
@@ -191,10 +191,10 @@ def _prompt_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "control_switch",
-            "description": "Guided workflow to safely inspect and toggle or power-cycle a managed USB switch.",
+            "description": "Guided workflow to safely inspect, toggle, or cycle a managed USB switch.",
             "arguments": [
                 {"name": "action", "description": "status | on | off | toggle | cycle", "required": False},
-                {"name": "device_id", "description": "Optional device ID", "required": False},
+                {"name": "device_id", "description": "Optional switch ID", "required": False},
             ],
         }
     ]
@@ -205,7 +205,7 @@ def _resource_definitions() -> list[dict[str, Any]]:
         {
             "uri": "usb-switch://status/current",
             "name": "Current Switch Status",
-            "description": "Live JSON snapshot of all managed switch devices and manual lock state.",
+            "description": "Live JSON snapshot of all managed USB switches.",
             "mimeType": "application/json",
         },
         {
@@ -388,6 +388,7 @@ class McpHttpServer:
             self._thread = None
             self._running = False
             self._bound_port = 0
+            self._last_error = ""
         if httpd is not None:
             try:
                 httpd.shutdown()
@@ -650,7 +651,6 @@ class McpHttpServer:
             "active_device": snap.get("device_id", ""),
             "endpoint": snap.get("endpoint", ""),
             "state": snap.get("status", "unknown"),
-            "manual_lock": bool(snap.get("manual_lock", False)),
         }
 
     def _make_handler(self):

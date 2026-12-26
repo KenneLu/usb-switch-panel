@@ -1,15 +1,19 @@
-# USB Switch Panel MCP Integration Guide
+# MCP & VM Tunnel Integration Guide
 
-`usb-switch-panel` runs as the single-owner tray proxy on Windows for hardware power switches. It exposes a standard **Streamable HTTP MCP** server on loopback and manages SSH reverse tunnels so Linux VM clients and automation scripts can control the same switch without serial port contention.
+USB Switch Panel includes a built-in **Streamable HTTP MCP** server and an SSH reverse-tunnel manager. Once enabled, AI agents and automation scripts on Windows or inside Linux VMs can query and control the same USB switch through one endpoint without serial port conflicts.
 
-## 1. Default Endpoints
+## 1. Server Toggle and Default Endpoints
+
+Open **Settings -> MCP & Integration** to enable or disable the MCP server at any time or change its listen port.
 
 - **Windows Local MCP Endpoint**: `http://127.0.0.1:23380/mcp`
 - **Windows Health Endpoint**: `http://127.0.0.1:23380/healthz`
 - **Linux VM Reverse-Tunnel Endpoint**: `http://127.0.0.1:22380/mcp`
 - **Runtime Discovery File**: `%LOCALAPPDATA%\usb-switch-panel\runtime.json` (contains active PID and listen port; never stores tokens)
 
-## 2. Windows Local MCP Client Configuration
+## 2. Windows Local MCP Setup
+
+Add the snippet below to your MCP client configuration (or click **Copy Windows MCP Config** in **Settings -> MCP & Integration**):
 
 ```json
 {
@@ -21,7 +25,7 @@
 }
 ```
 
-If Bearer Token authentication is enabled in **Settings -> MCP & Integration**, include the token stored in `%LOCALAPPDATA%\usb-switch-panel\mcp.token`:
+If Bearer Token authentication is enabled, include the token header. The token is stored separately in `%LOCALAPPDATA%\usb-switch-panel\mcp.token` and is never written into `config.json` or `runtime.json`:
 
 ```json
 {
@@ -36,17 +40,17 @@ If Bearer Token authentication is enabled in **Settings -> MCP & Integration**, 
 }
 ```
 
-## 3. Linux VM Integration (via SSH Reverse Tunnel)
+## 3. Linux VM Setup (SSH Reverse Tunnel)
 
-1. Open **Settings -> VM Tunnels**, add your VM target (username, host, SSH port, optional private key, remote port `22380` by default), and click **Connect Now**.
-   - **Passphrase-protected keys**: SSH runs non-interactively with `BatchMode=yes`. Load passphrase-protected keys into Windows OpenSSH Agent via `ssh-add <key-path>` before connecting.
-2. Verify tunnel health inside the VM:
+1. Open **Settings -> VM Tunnels**, add a target with username, host, SSH port, optional private key path, and remote port (`22380` by default), save it, and click **Connect Now**.
+2. If your private key uses a passphrase, load it into Windows OpenSSH Agent first with `ssh-add <key-path>`, because background `ssh` runs non-interactively with `BatchMode=yes`.
+3. Verify tunnel reachability inside the VM:
 
 ```bash
 curl -sf http://127.0.0.1:22380/healthz
 ```
 
-3. Configure your VM MCP client:
+4. Configure your VM MCP client to use the forwarded port (or click **Copy VM MCP Config** in Settings):
 
 ```json
 {
@@ -62,15 +66,15 @@ curl -sf http://127.0.0.1:22380/healthz
 
 | Tool | Description | Key Arguments |
 |---|---|---|
-| `switch_list_devices` | List configured devices, live states, remaining cooldowns, and manual lock flag | none |
-| `switch_status` | Query power state (read-only, exempt from rate guard) | `device_id?`, `port?`, `refresh?=true`, `caller?` |
-| `switch_on` | Turn power ON with cooldown and safety guards | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
-| `switch_off` | Turn power OFF | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
-| `switch_toggle` | Toggle power state | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
-| `switch_cycle` | Power cycle (pre-checks 2-op quota, OFF -> discharge wait -> ON) | `device_id?`, `port?`, `wait_s?=12`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_list_devices` | List configured USB switches, active switch, cached states, and remaining cooldowns | none |
+| `switch_status` | Query current on/off state (read-only, exempt from rate guard) | `device_id?`, `port?`, `refresh?=true`, `caller?` |
+| `switch_on` | Turn the switch ON with interval and rate guards | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_off` | Turn the switch OFF | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_toggle` | Toggle the switch on/off state | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_cycle` | Run an OFF -> wait -> ON cycle (pre-checks 2-op quota before sending OFF) | `device_id?`, `port?`, `wait_s?=12`, `auto_wait?=true`, `force?=false`, `caller?` |
 
-## 5. Safety Guards
+## 5. Access Security
 
-- **Loopback Isolation**: Binds strictly to `127.0.0.1` and enforces `Host` and `Origin` header validation against DNS rebinding and cross-site requests.
-- **Manual Lock**: Enabling Manual Lock in the control panel rejects external MCP write operations with `error_code="MANUAL_LOCKED"` while keeping read-only queries available.
-- **Serial Kernel Hang Isolation**: The CH340 driver disables `FlushFileBuffers` and executes each transaction inside an isolated short-lived worker process with a 5-second hard timeout.
+- **Loopback Only**: Binds strictly to `127.0.0.1` and validates `Host` and `Origin` headers against cross-site and DNS-rebinding requests.
+- **Optional Bearer Token**: Enable token authentication in Settings whenever local callers require explicit credentials, and rotate the token at any time.
+- **Isolated Serial Timeout**: Serial transactions run inside a short-lived worker process with a 5-second hard timeout; if an adapter stalls, MCP callers receive explicit `IO_TIMEOUT` or `IO_STUCK` errors instead of hanging indefinitely.

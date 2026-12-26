@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""单主开关控制中枢单元测试：旧配置迁移、双粒度锁、护栏、人工锁定、cycle 预检与持久化。"""
+"""USB 开关控制中枢单元测试：旧配置迁移、双粒度锁、护栏、cycle 预检与持久化。"""
 from __future__ import annotations
 
 import json
@@ -68,32 +68,51 @@ class TestSwitchManager(unittest.TestCase):
             with self.assertRaises(ValueError):
                 save_app_config(cfg_path, cfg)
 
-    def test_manual_lock_blocks_external_mcp_writes_only(self) -> None:
-        drv = MockSwitchDriver()
-        clock = [1000.0]
-        with _cleanup.scratch("mgr-lock") as td:
-            mgr = SwitchManager(
-                self._make_mock_config(min_interval_s=0.0, off_to_on_min_s=0.0),
-                state_path=Path(td) / "state.json",
-                driver_resolver=lambda _k: drv,
-                now_fn=lambda: clock[0],
-                sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
-            )
-            mgr.set_manual_lock(True, persist=False)
+    def test_default_config_neutral_name_and_no_manual_lock(self) -> None:
+        from switch_manager import DEFAULT_CONFIG
 
-            # 外部 MCP 写操作被拒绝
-            r_mcp_off = mgr.execute("off", source="mcp:agent")
-            self.assertFalse(r_mcp_off["ok"])
-            self.assertEqual(r_mcp_off["error_code"], "MANUAL_LOCKED")
+        self.assertNotIn("manual_lock", DEFAULT_CONFIG)
+        self.assertEqual(DEFAULT_CONFIG["devices"][0]["id"], "default")
+        self.assertEqual(DEFAULT_CONFIG["devices"][0]["name"], "")
+        with _cleanup.scratch("mgr-default") as td:
+            mgr = SwitchManager(DEFAULT_CONFIG, state_path=Path(td) / "state.json")
+            snap = mgr.get_snapshot()
+            listed = mgr.list_devices()
+            self.assertNotIn("manual_lock", snap)
+            self.assertNotIn("manual_lock", listed)
+            self.assertEqual(snap["name"], "")
 
-            # 外部 MCP 只读 status 放行
-            r_mcp_st = mgr.execute("status", source="mcp:agent")
-            self.assertTrue(r_mcp_st["ok"])
+    def test_legacy_default_placeholder_name_migrates_to_empty_and_preserves_custom(self) -> None:
+        for old_name in ("USB Switch", "USB 开关"):
+            with _cleanup.scratch("mgr-name-mig") as td:
+                cfg_path = Path(td) / "config.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 2,
+                            "active_device_id": "default",
+                            "devices": [{"id": "default", "name": old_name, "driver": "serial_ch340_4b", "options": {"port": "MOCK_PORT"}}],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                norm, migrated = normalize_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+                self.assertTrue(migrated)
+                self.assertEqual(norm["devices"][0]["name"], "")
+                loaded = load_app_config(cfg_path)
+                self.assertEqual(loaded["devices"][0]["name"], "")
+                disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(disk["devices"][0]["name"], "")
 
-            # 本机 GUI 写操作放行
-            r_gui_off = mgr.execute("off", source="gui")
-            self.assertTrue(r_gui_off["ok"])
-            self.assertEqual(r_gui_off["state"], "off")
+        custom_raw = {
+            "schema_version": 2,
+            "active_device_id": "default",
+            "devices": [{"id": "default", "name": "实验室开关", "driver": "serial_ch340_4b", "options": {"port": "MOCK_PORT"}}],
+        }
+        custom_norm, custom_migrated = normalize_config(custom_raw)
+        self.assertFalse(custom_migrated)
+        self.assertEqual(custom_norm["devices"][0]["name"], "实验室开关")
 
     def test_cycle_prechecks_two_quota_and_clamps_wait_s(self) -> None:
         drv = MockSwitchDriver()
@@ -124,7 +143,7 @@ class TestSwitchManager(unittest.TestCase):
             res = mgr.execute("cycle", wait_s=3.0, source="mcp")
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "RATE_LIMITED")
-            self.assertEqual(len(drv.calls), calls_before)  # 零下发，设备未被断电留死
+            self.assertEqual(len(drv.calls), calls_before)  # 零下发，避免关闭后配额不足无法重开
 
             # 窗口过期后发起 cycle 且传较小 wait_s=2.0 -> 必须钳制至 >= off_to_on_min_s(10.0)
             clock[0] += 700.0

@@ -21,7 +21,6 @@ from switch_manager import DEFAULT_CONFIG, DEFAULT_MCP_PORT, FORBIDDEN_CONFIG_KE
 def build_template() -> dict[str, Any]:
     tpl = copy.deepcopy(DEFAULT_CONFIG)
     tpl["language"] = "auto"
-    tpl["manual_lock"] = False
     tpl["start_tunnels_on_launch"] = False
     tpl["quit_stop_tunnels"] = False
     tpl["tunnel_probe_interval_sec"] = 60

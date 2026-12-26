@@ -26,7 +26,7 @@ class SwitchDriver(ABC):
     """与传输协议解耦的开关驱动抽象接口。
 
     任何串口继电器、Wi-Fi HTTP/MQTT 开关或蓝牙开关均只需继承此类并注册至 registry，
-    即可无缝复用单主调度、护栏、MCP 服务、VM 隧道与桌面控制面板。
+    即可无缝复用串行调度、操作护栏、MCP 服务、VM 隧道与桌面控制面板。
     """
 
     driver_type: str = ""
@@ -47,7 +47,7 @@ class SwitchDriver(ABC):
 
     @abstractmethod
     def set_power(self, options: dict[str, Any], on: bool) -> DriverResult:
-        """控制通电（on=True）或断电（on=False）。"""
+        """控制开关开启（on=True）或关闭（on=False）。"""
 
     @abstractmethod
     def toggle(self, options: dict[str, Any]) -> DriverResult:

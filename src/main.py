@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""USB 开关面板主入口：托盘常驻单主控制中枢 + Streamable HTTP MCP + VM 反向隧道。"""
+"""USB 开关面板主入口：托盘控制面板 + Streamable HTTP MCP + VM 反向隧道。"""
 from __future__ import annotations
 
 import sys
@@ -12,10 +12,13 @@ if "--_serial-io-worker" in sys.argv:
 
     raise SystemExit(run_io_worker_argv(sys.argv[1:]))
 
+import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import queue
+import tempfile
 import threading
 import time
 import traceback
@@ -77,7 +80,25 @@ TOKEN_PATH = USER_DATA_DIR / "mcp.token"
 RUNTIME_PATH = USER_DATA_DIR / "runtime.json"
 BACKUP_DIR = USER_DATA_DIR / "_backup"
 
-SINGLE_INSTANCE_NAME = f"Local\\{APP_ID}-single-instance"
+def derive_single_instance_name(
+    data_dir_override: str | None = None,
+    user_data_dir: Path | None = None,
+) -> str:
+    """派生单实例互斥体名：正式态恒为 Local\\<APP_ID>-single-instance；设置 DATA_DIR 隔离态按路径摘要独立隔离。"""
+    override = (
+        os.environ.get("USB_SWITCH_PANEL_DATA_DIR", "")
+        if data_dir_override is None
+        else data_dir_override
+    ).strip()
+    if not override:
+        return f"Local\\{APP_ID}-single-instance"
+    target = Path(user_data_dir) if user_data_dir is not None else USER_DATA_DIR
+    norm = str(target.resolve()).lower()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+    return f"Local\\{APP_ID}-iso-{digest}"
+
+
+SINGLE_INSTANCE_NAME = derive_single_instance_name()
 SHUTDOWN_FORCE_TIMEOUT = 8.0
 
 _ICON_HANDLE_CACHE: dict[str, int] = {}
@@ -321,14 +342,16 @@ def cmd_smoke() -> int:
         check("i18n min keys", all(k in i18n.TABLES.get("zh", {}) and k in i18n.TABLES.get("en", {})
                                    for k in i18n.KEY_MIN_SET))
         docs = resolve_docs_dir()
-        check("docs zh", (docs / "zh" / "setup.md").is_file())
-        check("docs en", (docs / "en" / "setup.md").is_file())
+        check("docs zh help", (docs / "zh" / "help.md").is_file())
+        check("docs en help", (docs / "en" / "help.md").is_file())
+        check("docs zh setup", (docs / "zh" / "setup.md").is_file())
+        check("docs en setup", (docs / "en" / "setup.md").is_file())
 
         # 配置迁移校验
         migrated_cfg, migrated = normalize_config({"port": "MOCK_MIGRATED"})
         check("legacy config migrate", migrated and migrated_cfg["devices"][0]["options"]["port"] == "MOCK_MIGRATED")
 
-        # 离线仿真驱动 + 单主控制中枢 + MCP HTTP 回环测试（随机临时端口 port=0，绝不碰物理串口）
+        # 离线仿真驱动 + 控制中枢 + MCP HTTP 回环测试（随机临时端口 port=0，绝不碰物理串口）
         scratch = temp_kit.scratch_dir("smoke")
         try:
             mock_cfg = {
@@ -393,11 +416,11 @@ def cmd_smoke() -> int:
 
 
 def cmd_ui_check() -> int:
-    """无阻塞构建快捷控制面板与四分页设置窗口并核验全部核心控件。"""
+    """无阻塞构建快捷控制面板、四分页设置窗口与双标签帮助窗口并核验全部核心控件。"""
     import tkinter as tk
     from PIL import ImageTk
     import panel_render
-    from settings_ui import SettingsWindow
+    from settings_ui import HelpWindow, SettingsWindow
 
     errors: list[str] = []
     scratch = temp_kit.scratch_dir("uicheck")
@@ -422,7 +445,6 @@ def cmd_ui_check() -> int:
                 last_source="mcp:ui-check",
                 mcp_info={"running": True, "port": DEFAULT_MCP_PORT},
                 tunnel_info={"online": 1, "total": 1},
-                manual_lock=False,
                 scale=sc,
             )
             ph = ImageTk.PhotoImage(img, master=root)
@@ -447,6 +469,13 @@ def cmd_ui_check() -> int:
         root.update_idletasks()
         errors.extend(sw.verify_widgets())
         sw.close()
+
+        # 3. 验证双标签帮助窗口构建与 Markdown 渲染
+        hw = HelpWindow(root, docs_dir=resolve_docs_dir(), mcp_port=DEFAULT_MCP_PORT, initial_tab=0)
+        root.update_idletasks()
+        errors.extend(hw.verify_widgets())
+        hw.close()
+
         root.destroy()
         root = None
     except Exception as exc:
@@ -467,10 +496,11 @@ def cmd_ui_check() -> int:
 
 
 def cmd_release_check() -> int:
-    """打包产物发布前自检：冻结态、出厂干净配置、全套状态帧、菜单构建、双语接入文档。"""
+    """打包产物发布前自检：冻结态、出厂干净配置、全套状态帧、真实 SwitchPanelApp 菜单构建、双语接入文档。"""
     import pystray
 
     checks: list[tuple[str, bool]] = []
+    scratch = temp_kit.scratch_dir("release-check")
 
     def check(name: str, ok: Any) -> None:
         checks.append((name, bool(ok)))
@@ -491,19 +521,48 @@ def cmd_release_check() -> int:
             im = tray_icons.get(key)
             check(f"state frame {key}", im is not None and im.size[0] > 0)
 
-        dummy_menu = pystray.Menu(pystray.MenuItem(t("menu_quit"), lambda _i, _m: None))
-        dummy_icon = pystray.Icon(APP_ID, tray_icons.get("on"), t("app_title"), dummy_menu)
-        check("tray icon constructible", dummy_icon is not None)
+        # 真实实例化 SwitchPanelApp 并调用真实 build_menu()（覆盖空隧道 + 含隧道两种构型）
+        log_lines: list[str] = []
+        test_cfg_path = scratch / "config.json"
+        save_app_config(test_cfg_path, cfg)
+        app = SwitchPanelApp(
+            log=lambda *parts: log_lines.append(" ".join(str(p) for p in parts)),
+            open_log_dir=lambda: None,
+            start_minimized=True,
+            config_path=test_cfg_path,
+            state_path=scratch / "switch_state.json",
+            token_path=scratch / "mcp.token",
+            runtime_path=scratch / "runtime.json",
+        )
+        menu_empty = app.build_menu()
+        icon_empty = pystray.Icon(APP_ID, tray_icons.get("on"), t("app_title"), menu_empty)
+        check("real menu empty-tunnels", icon_empty is not None)
+
+        sample_targets = [
+            {"name": "VM-Check", "user": "dev", "host": "vm.local", "port": 22, "key": "", "remote_port": 22380, "enabled": True}
+        ]
+        app.cfg["targets"] = sample_targets
+        app.tunnel_manager.sync_targets(sample_targets)
+        menu_with_tun = app.build_menu()
+        icon_with_tun = pystray.Icon(APP_ID, tray_icons.get("on_tunnel"), t("app_title"), menu_with_tun)
+        check("real menu with-tunnels", icon_with_tun is not None)
+
+        bad_logs = [ln for ln in log_lines if any(tok in ln.lower() for tok in ("error", "attributeerror", "valueerror", "traceback"))]
+        check("zero startup/menu errors", not bad_logs)
 
         docs = resolve_docs_dir()
-        check("docs zh bundled", (docs / "zh" / "setup.md").is_file() and (docs / "zh" / "setup.md").stat().st_size > 400)
-        check("docs en bundled", (docs / "en" / "setup.md").is_file() and (docs / "en" / "setup.md").stat().st_size > 400)
+        check("docs zh help bundled", (docs / "zh" / "help.md").is_file() and (docs / "zh" / "help.md").stat().st_size > 200)
+        check("docs en help bundled", (docs / "en" / "help.md").is_file() and (docs / "en" / "help.md").stat().st_size > 200)
+        check("docs zh setup bundled", (docs / "zh" / "setup.md").is_file() and (docs / "zh" / "setup.md").stat().st_size > 400)
+        check("docs en setup bundled", (docs / "en" / "setup.md").is_file() and (docs / "en" / "setup.md").stat().st_size > 400)
         check("mutex name valid", mutex_name_is_valid(APP_ID, mutex_name=SINGLE_INSTANCE_NAME))
 
         failed = [name for name, ok in checks if not ok]
         detail = "PASS" if not failed else "FAIL missing=" + ",".join(failed)
     except Exception as exc:
         detail = f"FAIL {type(exc).__name__}: {exc}"
+    finally:
+        temp_kit.rmtree_cleanup(scratch)
 
     line = f"{APP_ID} release v{VERSION}: {detail}\n"
     _write_diag_log("release.log", line)
@@ -517,40 +576,27 @@ def cmd_release_check() -> int:
 class SwitchPanelApp:
     """主应用协调器：主线程跑 pystray，唯一专用 UI 线程持隐藏 Tk 根。"""
 
-    def __init__(self, *, log: Callable[..., None], open_log_dir: Callable[[], None], start_minimized: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        log: Callable[..., None],
+        open_log_dir: Callable[[], None],
+        start_minimized: bool = False,
+        config_path: Path | None = None,
+        state_path: Path | None = None,
+        token_path: Path | None = None,
+        runtime_path: Path | None = None,
+    ) -> None:
         self.log = log
         self.open_log_dir = open_log_dir
         self.start_minimized = start_minimized
         self.docs_dir = resolve_docs_dir()
+        self.config_path = Path(config_path) if config_path is not None else CONFIG_PATH
+        self.state_path = Path(state_path) if state_path is not None else STATE_PATH
+        self.token_path = Path(token_path) if token_path is not None else TOKEN_PATH
+        self.runtime_path = Path(runtime_path) if runtime_path is not None else RUNTIME_PATH
 
-        self.cfg = load_app_config(CONFIG_PATH, on_error=lambda e: self.log("config load error:", e))
-        i18n.init(str(self.cfg.get("language") or "auto"))
-
-        self.token_store = TokenStore(TOKEN_PATH)
-        self.manager = SwitchManager(
-            self.cfg,
-            state_path=STATE_PATH,
-            config_path=CONFIG_PATH,
-            log=self.log,
-        )
-        mcp_cfg = self.cfg.get("mcp") or {}
-        self.mcp_server = McpHttpServer(
-            self.manager,
-            port=int(mcp_cfg.get("port", DEFAULT_MCP_PORT)),
-            auth_enabled=bool(mcp_cfg.get("auth_enabled", False)),
-            token_store=self.token_store,
-            runtime_path=RUNTIME_PATH,
-            docs_dir=self.docs_dir,
-            on_status_change=lambda _s: self._on_backend_changed(),
-            log=self.log,
-        )
-        self.tunnel_manager = TunnelManager(
-            local_port_getter=lambda: int(self.mcp_server.status_snapshot().get("port", DEFAULT_MCP_PORT)),
-            on_change=lambda _s: self._on_backend_changed(),
-            log=self.log,
-        )
-        self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
-
+        # 全部生命周期、托盘与 UI 状态字段必须在创建子管理器并注册回调之前就位
         self.stop_event = threading.Event()
         self.shutdown_lock = threading.Lock()
         self.shutdown_started = threading.Event()
@@ -568,6 +614,7 @@ class SwitchPanelApp:
         # 唯一专用 Tk UI 线程状态
         self._ui_q: queue.Queue[Callable[[], None]] = queue.Queue()
         self._ui_ready = threading.Event()
+        self._ui_destroyed = threading.Event()
         self._ui_thread: threading.Thread | None = None
         self._ui_root: Any = None
         self._panel_win: Any = None
@@ -577,8 +624,37 @@ class SwitchPanelApp:
         self._panel_hover: str | None = None
         self._panel_scale: float = get_system_dpi_scale()
         self._port_menu_win: Any = None
+        self._port_menu_focusout_at: float = 0.0
         self._settings_win: Any = None
+        self._help_win: Any = None
 
+        self.cfg = load_app_config(self.config_path, on_error=lambda e: self.log("config load error:", e))
+        i18n.init(str(self.cfg.get("language") or "auto"))
+
+        self.token_store = TokenStore(self.token_path)
+        self.manager = SwitchManager(
+            self.cfg,
+            state_path=self.state_path,
+            config_path=self.config_path,
+            log=self.log,
+        )
+        mcp_cfg = self.cfg.get("mcp") or {}
+        self.mcp_server = McpHttpServer(
+            self.manager,
+            port=int(mcp_cfg.get("port", DEFAULT_MCP_PORT)),
+            auth_enabled=bool(mcp_cfg.get("auth_enabled", False)),
+            token_store=self.token_store,
+            runtime_path=self.runtime_path,
+            docs_dir=self.docs_dir,
+            on_status_change=lambda _s: self._on_backend_changed(),
+            log=self.log,
+        )
+        self.tunnel_manager = TunnelManager(
+            local_port_getter=lambda: int(self.mcp_server.status_snapshot().get("port", DEFAULT_MCP_PORT)),
+            on_change=lambda _s: self._on_backend_changed(),
+            log=self.log,
+        )
+        self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
         self.manager.add_listener(lambda _snap: self._on_backend_changed())
 
     # ---------------- UI 线程封送 ----------------
@@ -671,7 +747,6 @@ class SwitchPanelApp:
         return (
             i18n.current_lang(),
             bool(snap.get("busy")),
-            bool(snap.get("manual_lock")),
             str(snap.get("status")),
             tuple((item["key"], item["connected"], item["name"]) for item in tun["items"]),
             int(self.cfg.get("tunnel_probe_interval_sec", 60)),
@@ -731,6 +806,7 @@ class SwitchPanelApp:
         win.configure(bg="#0a0e14")
         win.resizable(False, False)
         win.protocol("WM_DELETE_WINDOW", self._hide_panel)
+        win.bind("<Configure>", lambda _e: self._close_port_menu())
         win.update_idletasks()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
@@ -772,14 +848,13 @@ class SwitchPanelApp:
             status=str(snap.get("status", "unknown")),
             port=str(snap.get("endpoint") or ""),
             driver_name=drv_name,
-            device_name=str(snap.get("name") or t("panel_title")),
+            device_name=str(snap.get("name") or ""),
             last_rx=str(snap.get("last_rx") or "—"),
             last_cmd=str(snap.get("last_cmd") or "—"),
             last_source=str(snap.get("last_source") or ""),
             cooldown_s=float(snap.get("cooldown_remaining_s") or 0.0),
             mcp_info=self.mcp_server.status_snapshot(),
             tunnel_info=self.tunnel_manager.summary(),
-            manual_lock=bool(snap.get("manual_lock", False)),
             message=msg,
             busy=bool(snap.get("busy", False)),
             hover=self._panel_hover,
@@ -819,15 +894,33 @@ class SwitchPanelApp:
                 pass
         self._show_panel()
 
-    def _close_port_menu(self) -> None:
+    def _close_port_menu(self, *, from_focusout: bool = False) -> None:
         win = self._port_menu_win
         self._port_menu_win = None
         if win is not None:
+            if from_focusout:
+                self._port_menu_focusout_at = time.monotonic()
             try:
                 if win.winfo_exists():
                     win.destroy()
             except Exception:
                 pass
+
+    def _toggle_port_menu(self) -> None:
+        """端口下拉按钮点击切换：用 FocusOut 时间戳去抖，彻底消除二次点击闪烁重弹。"""
+        win = self._port_menu_win
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    self._close_port_menu(from_focusout=False)
+                    return
+            except Exception:
+                self._port_menu_win = None
+        if self._port_menu_focusout_at > 0.0 and (time.monotonic() - self._port_menu_focusout_at) < 0.25:
+            self._port_menu_focusout_at = 0.0
+            return
+        self._port_menu_focusout_at = 0.0
+        self._open_port_menu()
 
     def _open_port_menu(self) -> None:
         """端口下拉弹窗：单弹窗互斥、唯一行高单源、屏底边界钳制、Esc 关闭与悬浮高亮。"""
@@ -837,7 +930,7 @@ class SwitchPanelApp:
 
         if self.manager.get_snapshot().get("busy"):
             return
-        self._close_port_menu()
+        self._close_port_menu(from_focusout=False)
         ports = self.manager.list_serial_candidates()
         current_port = str(self.manager.get_snapshot().get("endpoint") or "")
         scale = self._panel_scale
@@ -881,17 +974,24 @@ class SwitchPanelApp:
 
         def _on_click(evt: Any) -> None:
             idx = panel_render.port_menu_hit_index(evt.y, len(ports), scale)
-            self._close_port_menu()
+            self._close_port_menu(from_focusout=False)
             if 0 <= idx < len(ports):
                 self.manager.set_active_serial_port(ports[idx], persist=True)
                 self._dispatch_action("status", source="gui")
 
+        def _focus_later() -> None:
+            try:
+                if top.winfo_exists():
+                    top.focus_force()
+            except Exception:
+                pass
+
         cv.bind("<Motion>", _on_motion)
         cv.bind("<Leave>", lambda _e: _redraw(-1))
         cv.bind("<Button-1>", _on_click)
-        top.bind("<Escape>", lambda _e: self._close_port_menu())
-        top.bind("<FocusOut>", lambda _e: self._close_port_menu())
-        top.after(40, top.focus_force)
+        top.bind("<Escape>", lambda _e: self._close_port_menu(from_focusout=False))
+        top.bind("<FocusOut>", lambda _e: self._close_port_menu(from_focusout=True))
+        top.after(40, _focus_later)
 
     def _on_panel_click(self, event: Any) -> None:
         import panel_render
@@ -904,11 +1004,11 @@ class SwitchPanelApp:
         elif name == "refresh":
             self._dispatch_action("status", source="gui")
         elif name == "port":
-            self._open_port_menu()
+            self._toggle_port_menu()
         elif name == "probe":
             self._dispatch_probe()
-        elif name == "lock":
-            self.manager.set_manual_lock(not self.manager.is_manual_locked(), persist=True)
+        elif name == "help":
+            self._open_help(0)
         elif name == "settings":
             self._open_settings()
 
@@ -926,6 +1026,29 @@ class SwitchPanelApp:
             self._render_panel_only()
 
     # ---------------- 设置窗口与业务动作 ----------------
+
+    def _open_help(self, tab: int = 0) -> None:
+        from settings_ui import HelpWindow
+
+        port = int(self.mcp_server.status_snapshot().get("port") or DEFAULT_MCP_PORT)
+        if self._help_win is not None:
+            try:
+                if self._help_win.win.winfo_exists():
+                    self._help_win.reload(mcp_port=port)
+                    self._help_win.select_tab(tab)
+                    self._help_win.focus()
+                    return
+            except Exception:
+                pass
+        self._help_win = HelpWindow(
+            self._ui_root,
+            docs_dir=self.docs_dir,
+            mcp_port=port,
+            initial_tab=tab,
+            on_apply_icon=apply_window_icon,
+            on_closed=lambda: setattr(self, "_help_win", None),
+        )
+        self._help_win.focus()
 
     def _open_settings(self) -> None:
         from settings_ui import SettingsWindow
@@ -950,6 +1073,7 @@ class SwitchPanelApp:
             on_check_update=self.check_update_async,
             on_download_update=self.download_and_update_async,
             on_open_logs=self.open_log_dir,
+            on_open_help=self._open_help,
             on_ui_post=self.ui_post,
             on_apply_icon=apply_window_icon,
             on_closed=lambda: setattr(self, "_settings_win", None),
@@ -964,7 +1088,7 @@ class SwitchPanelApp:
     def _change_language(self, lang: str) -> None:
         i18n.init(lang)
         self.cfg["language"] = lang
-        save_app_config(CONFIG_PATH, self.cfg)
+        save_app_config(self.config_path, self.cfg)
         self._refresh_tray_menu(force=True)
         self.ui_post(self._rebuild_open_windows_after_lang)
 
@@ -974,6 +1098,14 @@ class SwitchPanelApp:
         if self._settings_win is not None:
             self._settings_win.close()
             self._open_settings()
+        if self._help_win is not None:
+            cur_tab = 0
+            try:
+                cur_tab = int(self._help_win.notebook.index("current"))
+            except Exception:
+                pass
+            self._help_win.close()
+            self._open_help(cur_tab)
 
     def _dispatch_action(self, action: str, *, source: str = "gui", wait_s: float = 12.0) -> None:
         if self.manager.get_snapshot().get("busy"):
@@ -1083,7 +1215,7 @@ class SwitchPanelApp:
 
     def _set_probe_interval(self, seconds: int) -> None:
         self.cfg["tunnel_probe_interval_sec"] = int(seconds)
-        save_app_config(CONFIG_PATH, self.cfg)
+        save_app_config(self.config_path, self.cfg)
         self._refresh_tray_menu(force=True)
 
     def _toggle_autostart(self) -> None:
@@ -1102,7 +1234,7 @@ class SwitchPanelApp:
             def _persist_cb(val: bool) -> None:
                 self.cfg["quit_stop_tunnels"] = bool(val)
                 try:
-                    save_app_config(CONFIG_PATH, self.cfg)
+                    save_app_config(self.config_path, self.cfg)
                 except Exception as exc:
                     self.log("persist quit_stop_tunnels failed:", exc)
 
@@ -1134,34 +1266,75 @@ class SwitchPanelApp:
     def build_menu(self) -> Any:
         import pystray
 
-        snap = self.manager.get_snapshot()
-        busy = bool(snap.get("busy", False))
         tun = self.tunnel_manager.summary()
-        interval = int(self.cfg.get("tunnel_probe_interval_sec", 60))
         latest = update_helper.update_ready()
+
+        # pystray.MenuItem 严格要求 action 位置参数数 <= 2，checked/enabled 参数数 <= 1；
+        # 循环内全部使用闭包工厂函数，杜绝带默认值的 3 参 lambda 触发 ValueError。
+        def _make_tunnel_action(target_cfg: dict[str, Any], connected: bool):
+            def _action(_icon: Any, _item: Any) -> None:
+                if connected:
+                    threading.Thread(
+                        target=lambda: self.tunnel_manager.disconnect_target(target_cfg, stop_adopted=True),
+                        daemon=True,
+                    ).start()
+                else:
+                    threading.Thread(
+                        target=lambda: self.tunnel_manager.connect_target(target_cfg),
+                        daemon=True,
+                    ).start()
+
+            return _action
+
+        def _make_checked_const(flag: bool):
+            def _checked(_item: Any) -> bool:
+                return flag
+
+            return _checked
+
+        def _make_interval_action(seconds: int):
+            def _action(_icon: Any, _item: Any) -> None:
+                self._set_probe_interval(seconds)
+
+            return _action
+
+        def _make_interval_checked(seconds: int):
+            def _checked(_item: Any) -> bool:
+                return int(self.cfg.get("tunnel_probe_interval_sec", 60)) == seconds
+
+            return _checked
+
+        def _not_busy(_item: Any) -> bool:
+            return not bool(self.manager.get_snapshot().get("busy", False))
 
         tunnel_items: list[Any] = []
         if not tun["items"]:
             tunnel_items.append(pystray.MenuItem(t("menu_tunnel_empty"), None, enabled=False))
         else:
             for item in tun["items"]:
-                st_txt = t("menu_tunnel_online") if item["connected"] else t("menu_tunnel_offline")
-                raw_t = next((x for x in (self.cfg.get("targets") or []) if x.get("name") == item["name"] and x.get("host") == item["host"]), item)
-                if item["connected"]:
-                    cb = (lambda _i, _m, _t=raw_t: threading.Thread(
-                        target=lambda: self.tunnel_manager.disconnect_target(_t, stop_adopted=True), daemon=True
-                    ).start())
-                else:
-                    cb = (lambda _i, _m, _t=raw_t: threading.Thread(
-                        target=lambda: self.tunnel_manager.connect_target(_t), daemon=True
-                    ).start())
-                tunnel_items.append(pystray.MenuItem(f"{item['name']} · {st_txt}", cb, checked=lambda _m, _c=item["connected"]: _c))
+                is_conn = bool(item.get("connected", False))
+                st_txt = t("menu_tunnel_online") if is_conn else t("menu_tunnel_offline")
+                raw_t = next(
+                    (
+                        x
+                        for x in (self.cfg.get("targets") or [])
+                        if x.get("name") == item["name"] and x.get("host") == item["host"]
+                    ),
+                    item,
+                )
+                tunnel_items.append(
+                    pystray.MenuItem(
+                        f"{item['name']} · {st_txt}",
+                        _make_tunnel_action(raw_t, is_conn),
+                        checked=_make_checked_const(is_conn),
+                    )
+                )
 
         interval_items = [
             pystray.MenuItem(
                 t(f"interval_{sec}s"),
-                lambda _i, _m, _s=sec: self._set_probe_interval(_s),
-                checked=lambda _m, _s=sec: interval == _s,
+                _make_interval_action(sec),
+                checked=_make_interval_checked(sec),
                 radio=True,
             )
             for sec in PROBE_INTERVAL_CHOICES
@@ -1184,17 +1357,11 @@ class SwitchPanelApp:
         )
 
         quick_menu = pystray.Menu(
-            pystray.MenuItem(t("menu_on"), lambda _i, _m: self._dispatch_action("on", source="tray"), enabled=lambda _m: not busy),
-            pystray.MenuItem(t("menu_off"), lambda _i, _m: self._dispatch_action("off", source="tray"), enabled=lambda _m: not busy),
-            pystray.MenuItem(t("menu_cycle"), lambda _i, _m: self._dispatch_action("cycle", source="tray", wait_s=12.0), enabled=lambda _m: not busy),
-            pystray.MenuItem(t("menu_refresh"), lambda _i, _m: self._dispatch_action("status", source="tray"), enabled=lambda _m: not busy),
-            pystray.MenuItem(t("menu_probe"), lambda _i, _m: self._dispatch_probe(), enabled=lambda _m: not busy),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                t("menu_manual_lock"),
-                lambda _i, _m: self.manager.set_manual_lock(not self.manager.is_manual_locked(), persist=True),
-                checked=lambda _m: self.manager.is_manual_locked(),
-            ),
+            pystray.MenuItem(t("menu_on"), lambda _i, _m: self._dispatch_action("on", source="tray"), enabled=_not_busy),
+            pystray.MenuItem(t("menu_off"), lambda _i, _m: self._dispatch_action("off", source="tray"), enabled=_not_busy),
+            pystray.MenuItem(t("menu_cycle"), lambda _i, _m: self._dispatch_action("cycle", source="tray", wait_s=12.0), enabled=_not_busy),
+            pystray.MenuItem(t("menu_refresh"), lambda _i, _m: self._dispatch_action("status", source="tray"), enabled=_not_busy),
+            pystray.MenuItem(t("menu_probe"), lambda _i, _m: self._dispatch_probe(), enabled=_not_busy),
         )
 
         lang_menu = pystray.Menu(
@@ -1205,6 +1372,7 @@ class SwitchPanelApp:
         items = [
             pystray.MenuItem(t("menu_show_panel"), lambda _i, _m: self.ui_post(self._toggle_panel), default=True),
             pystray.MenuItem(t("menu_settings"), lambda _i, _m: self.ui_post(self._open_settings)),
+            pystray.MenuItem(t("menu_help"), lambda _i, _m: self.ui_post(lambda: self._open_help(0))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(t("menu_quick_actions"), quick_menu),
             pystray.MenuItem(t("menu_tunnels"), pystray.Menu(*tunnel_items)),
@@ -1235,6 +1403,7 @@ class SwitchPanelApp:
             if self.shutdown_started.is_set():
                 return
             self.shutdown_started.set()
+        self._ui_destroyed.clear()
 
         failsafe = threading.Timer(SHUTDOWN_FORCE_TIMEOUT, lambda: os._exit(0))
         failsafe.daemon = True
@@ -1263,17 +1432,21 @@ class SwitchPanelApp:
             except Exception as exc:
                 self.log("tray stop error:", exc)
 
-        self.tray_loop_ended.wait(timeout=0.6)
+        self.tray_loop_ended.wait(timeout=1.0)
         if self._ui_root is not None:
+
             def _destroy_tk() -> None:
                 try:
                     if self._ui_root is not None:
                         self._ui_root.destroy()
                 except Exception:
                     pass
-                os._exit(0)
+                finally:
+                    self._ui_destroyed.set()
 
             self.ui_post(_destroy_tk)
+        else:
+            self._ui_destroyed.set()
 
     # ---------------- 后台循环 ----------------
 
@@ -1317,43 +1490,205 @@ class SwitchPanelApp:
         import pystray
 
         tray_icons.init()
-        if (self.cfg.get("mcp") or {}).get("enabled", True):
-            self.mcp_server.start()
-
-        initial_key = self._current_tray_state_key()
-        self.tray_icon = pystray.Icon(
-            APP_ID,
-            tray_icons.get(initial_key),
-            t("app_title"),
-            self.build_menu(),
-        )
-        tray_icons.bind(self.tray_icon, initial_key)
+        _install_pystray_win32_guards(log=self.log)
         self._start_ui_thread()
 
+        loops_started = {"done": False}
+
+        def _make_tray_icon() -> Any:
+            initial_key = self._current_tray_state_key()
+            icon = pystray.Icon(
+                APP_ID,
+                tray_icons.get(initial_key),
+                t("app_title"),
+                self.build_menu(),
+            )
+            tray_icons.bind(icon, initial_key)
+            self.tray_icon = icon
+            return icon
+
         def _setup(icon: Any) -> None:
-            icon.visible = True
-            self.log(f"tray icon visible (initial_state={initial_key})")
-            threading.Thread(target=self._request_watch_loop, name="request-watch", daemon=True).start()
-            threading.Thread(target=self._tunnel_monitor_loop, name="tunnel-monitor", daemon=True).start()
-            threading.Thread(target=self._startup_update_check, name="startup-update", daemon=True).start()
+            try:
+                initial_key = self._current_tray_state_key()
+                icon.visible = True
+                self.log(f"tray icon visible (initial_state={initial_key})")
+                if not loops_started["done"]:
+                    loops_started["done"] = True
+                    if (self.cfg.get("mcp") or {}).get("enabled", True):
+                        self.mcp_server.start()
+                    threading.Thread(target=self._request_watch_loop, name="request-watch", daemon=True).start()
+                    threading.Thread(target=self._tunnel_monitor_loop, name="tunnel-monitor", daemon=True).start()
+                    threading.Thread(target=self._startup_update_check, name="startup-update", daemon=True).start()
 
-            if prev_update_note:
-                self.notify(prev_update_note)
+                if prev_update_note:
+                    self.notify(prev_update_note)
 
-            # 仅对已记住端口的活动设备静默刷新一次，绝不自动探测其他 COM 口
-            active_snap = self.manager.get_snapshot()
-            active_port = str((active_snap.get("options") or {}).get("port") or "").strip()
-            if active_port:
-                self._dispatch_action("status", source="startup")
-            if not self.start_minimized:
-                self.ui_post(self._show_panel)
+                # 仅对已记住端口的活动设备静默刷新一次，绝不自动探测其他 COM 口
+                active_snap = self.manager.get_snapshot()
+                active_port = str((active_snap.get("options") or {}).get("port") or "").strip()
+                if active_port:
+                    self._dispatch_action("status", source="startup")
+                if not self.start_minimized:
+                    self.ui_post(self._show_panel)
+            except Exception as exc:
+                self.log("tray setup error:", exc)
 
         self.tray_loop_ended.clear()
         try:
-            self.tray_icon.run(setup=_setup)
+            _run_tray_with_retry(_make_tray_icon, _setup, log=self.log)
         finally:
             self.tray_loop_ended.set()
+            if self.shutdown_started.is_set():
+                self._ui_destroyed.wait(timeout=1.5)
+                self.log("shutdown complete")
+            else:
+                self.stop_event.set()
+                try:
+                    self.mcp_server.stop()
+                except Exception:
+                    pass
         return 0
+
+
+class TrayStartupError(RuntimeError):
+    """托盘窗口创建在重试后仍失败（典型场景：受限终端/沙箱/非交互桌面）。"""
+
+
+def _install_pystray_win32_guards(log: Callable[..., None] = print) -> None:
+    """加固 pystray Win32 后端在安全软件/受限终端下的兼容性（幂等）。
+
+    1. ChangeWindowMessageFilterEx 仅用于提权进程放行 Explorer 重启广播，被 HIPS/沙箱
+       拒绝（WinError 5）时不应让已创建成功的托盘窗口直接崩溃。
+    2. serialized_image 默认写 %TEMP%\\*.ico，%TEMP% 不可写时自动回退到数据区子目录并在
+       LoadImage 完成后立即删除。
+    """
+    if os.name != "nt":
+        return
+    try:
+        from pystray import _win32 as pystray_win32
+        from pystray import _util as pystray_util
+        from pystray._util import win32 as pystray_win32_api
+    except Exception:
+        return
+
+    orig_filter = getattr(pystray_win32_api, "ChangeWindowMessageFilterEx", None)
+    if callable(orig_filter) and not getattr(orig_filter, "_usb_switch_guarded", False):
+
+        def _guarded_filter(hwnd: Any, msg: Any, action: Any, change_filter: Any = None) -> Any:
+            try:
+                return orig_filter(hwnd, msg, action, change_filter)
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5:
+                    try:
+                        log("tray: ChangeWindowMessageFilterEx skipped (access denied, code=5); continuing")
+                    except Exception:
+                        pass
+                    return True
+                raise
+
+        _guarded_filter._usb_switch_guarded = True  # type: ignore[attr-defined]
+        pystray_win32_api.ChangeWindowMessageFilterEx = _guarded_filter
+
+    orig_ser = getattr(pystray_win32, "serialized_image", None)
+    if callable(orig_ser) and not getattr(orig_ser, "_usb_switch_guarded", False):
+
+        @contextlib.contextmanager
+        def _safe_serialized_image(image: Any, fmt: str, extension: str | None = None):
+            suffix = ".%s" % (extension or fmt.lower())
+            fd: int | None = None
+            path = ""
+            try:
+                fd, path = tempfile.mkstemp(suffix)
+            except OSError:
+                fallback_dir = USER_DATA_DIR / "_icon_tmp"
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+                fd, path = tempfile.mkstemp(suffix, dir=str(fallback_dir))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    fd = None
+                    image.save(handle, format=fmt)
+                yield path
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if path:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+
+        _safe_serialized_image._usb_switch_guarded = True  # type: ignore[attr-defined]
+        pystray_util.serialized_image = _safe_serialized_image
+        pystray_win32.serialized_image = _safe_serialized_image
+
+
+def _run_tray_with_retry(
+    make_icon: Callable[[], Any],
+    setup: Callable[[Any], None],
+    *,
+    attempts: int = 3,
+    delays: tuple[float, ...] = (1.0, 2.0),
+    log: Callable[..., None] = print,
+) -> None:
+    """创建托盘窗口并进入消息循环；失败时换新 Icon 重试，最终失败抛 TrayStartupError。"""
+    last: Exception | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        icon = make_icon()
+        try:
+            icon.run(setup=setup)
+            return
+        except Exception as exc:
+            last = exc
+            try:
+                log(f"tray run failed (attempt {attempt}/{attempts}): {exc!r}")
+            except Exception:
+                pass
+            if attempt < attempts:
+                time.sleep(delays[min(attempt - 1, len(delays) - 1)])
+    raise TrayStartupError(last)
+
+
+def _startup_failure_text(exc: Exception, detail: str) -> str:
+    if isinstance(exc, TrayStartupError):
+        lines = [t("err_tray_denied_head"), "", t("err_tray_denied_hint")]
+    else:
+        lines = [t("err_startup_generic", detail=str(exc))]
+    if detail:
+        lines.extend(["", str(detail)[-1200:]])
+    return "\n".join(lines)
+
+
+def _message_box(text: str, title: str | None = None) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        ctypes.windll.user32.MessageBoxW(0, text, title or t("err_startup_title"), 0x10)
+        return True
+    except Exception:
+        return False
+
+
+def _show_startup_failure(exc: Exception, detail: str) -> None:
+    text = _startup_failure_text(exc, detail)
+    try:
+        temp_kit.write_crash_log("startup", detail, directory=LOG_DIR / "crash")
+    except Exception:
+        pass
+    try:
+        print(detail, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    headless = {"--version", "--make-icon", "--quit", "--smoke", "--ui-check", "--release"}
+    suppress_dialog = os.environ.get("USB_SWITCH_PANEL_NO_ERROR_DIALOG", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if not suppress_dialog and not headless.intersection(sys.argv[1:]):
+        _message_box(text, t("err_startup_title"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1393,7 +1728,8 @@ def main(argv: list[str] | None = None) -> int:
 
     clear_stale_show_request(USER_DATA_DIR, log=_LOG_FN)
     hold_exe_delete_guard(log=_LOG_FN)
-    autostart.migrate_autostart(log=_LOG_FN)
+    if not os.environ.get("USB_SWITCH_PANEL_DATA_DIR", "").strip():
+        autostart.migrate_autostart(log=_LOG_FN)
     temp_kit.sweep(log=_LOG_FN)
     update_helper.sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])
     prev_update_note = update_helper.pop_failed_update_note(str(UPDATE_DIR), log=_LOG_FN)
@@ -1417,17 +1753,17 @@ if __name__ == "__main__":
             _LOG_FN("fatal startup error:\n" + detail)
         except Exception:
             pass
-        try:
-            temp_kit.write_crash_log("startup", detail, directory=LOG_DIR / "crash")
-        except Exception:
-            pass
-        headless = {"--version", "--make-icon", "--quit", "--smoke", "--ui-check", "--release"}
-        if not headless.intersection(sys.argv[1:]) and os.name == "nt":
-            try:
-                ctypes.windll.user32.MessageBoxW(0, f"{APP_NAME} 启动失败：\n{exc}", APP_NAME, 0x10)
-            except Exception:
-                pass
+        _show_startup_failure(exc, detail)
     try:
+        import logging
+
+        for lg in (logging.root, *logging.Logger.manager.loggerDict.values()):
+            if isinstance(lg, logging.Logger):
+                for h in lg.handlers:
+                    try:
+                        h.flush()
+                    except Exception:
+                        pass
         if sys.stdout is not None:
             sys.stdout.flush()
         if sys.stderr is not None:

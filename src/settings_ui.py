@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -15,6 +16,206 @@ from template.i18n import current_lang, t
 
 from drivers import list_drivers
 from switch_manager import DEFAULT_DEVICE_GUARD, DEFAULT_MCP_PORT, DEFAULT_REMOTE_PORT, DEFAULT_SERIAL_OPTIONS
+
+_INLINE_MD_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`)")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+
+
+def _insert_inline_markdown(txt: tk.Text, text: str, base_tag: str = "body") -> None:
+    pos = 0
+    for m in _INLINE_MD_RE.finditer(text):
+        if m.start() > pos:
+            txt.insert(tk.END, text[pos : m.start()], (base_tag,))
+        tok = m.group(0)
+        if tok.startswith("**") and tok.endswith("**"):
+            txt.insert(tk.END, tok[2:-2], (base_tag, "bold"))
+        elif tok.startswith("`") and tok.endswith("`"):
+            txt.insert(tk.END, tok[1:-1], (base_tag, "inline_code"))
+        pos = m.end()
+    if pos < len(text):
+        txt.insert(tk.END, text[pos:], (base_tag,))
+
+
+def render_markdown_into_text(txt: tk.Text, content: str) -> None:
+    """轻量只读 Markdown 渲染：标题、加粗、列表、行内代码、代码块与表格，无第三方依赖。"""
+    txt.configure(state="normal")
+    txt.delete("1.0", tk.END)
+
+    txt.tag_configure("h1", font=("Microsoft YaHei UI", 14, "bold"), foreground="#0f172a", spacing1=4, spacing3=8)
+    txt.tag_configure("h2", font=("Microsoft YaHei UI", 11, "bold"), foreground="#1e293b", spacing1=12, spacing3=4)
+    txt.tag_configure("h3", font=("Microsoft YaHei UI", 10, "bold"), foreground="#334155", spacing1=8, spacing3=2)
+    txt.tag_configure("body", font=("Microsoft YaHei UI", 10), foreground="#1f2937", spacing1=2, spacing2=3, spacing3=4)
+    txt.tag_configure("bullet", font=("Microsoft YaHei UI", 10), foreground="#1f2937", lmargin1=14, lmargin2=26, spacing1=2, spacing2=2, spacing3=3)
+    txt.tag_configure("bold", font=("Microsoft YaHei UI", 10, "bold"))
+    txt.tag_configure("inline_code", font=("Consolas", 9), background="#eef2f6", foreground="#0f172a")
+    txt.tag_configure("code_block", font=("Consolas", 9), background="#f1f5f9", foreground="#0f172a", lmargin1=16, lmargin2=16, rmargin=12, spacing1=1, spacing3=1)
+    txt.tag_configure("table_row", font=("Consolas", 9), background="#f8fafc", foreground="#1e293b", lmargin1=10, lmargin2=10, spacing1=2, spacing3=2)
+
+    in_code = False
+    for raw_line in (content or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            if not in_code:
+                txt.insert(tk.END, "\n", ("body",))
+            continue
+        if in_code:
+            txt.insert(tk.END, raw_line + "\n", ("code_block",))
+            continue
+        if not stripped:
+            txt.insert(tk.END, "\n", ("body",))
+            continue
+        if stripped.startswith("### "):
+            txt.insert(tk.END, stripped[4:].strip() + "\n", ("h3",))
+            continue
+        if stripped.startswith("## "):
+            txt.insert(tk.END, stripped[3:].strip() + "\n", ("h2",))
+            continue
+        if stripped.startswith("# "):
+            txt.insert(tk.END, stripped[2:].strip() + "\n", ("h1",))
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            if _TABLE_SEP_RE.match(stripped):
+                continue
+            cells = [c.strip().replace("`", "") for c in stripped.strip("|").split("|")]
+            txt.insert(tk.END, "  |  ".join(cells) + "\n", ("table_row",))
+            continue
+        if stripped.startswith(("- ", "* ")):
+            txt.insert(tk.END, "• ", ("bullet",))
+            _insert_inline_markdown(txt, stripped[2:].strip(), base_tag="bullet")
+            txt.insert(tk.END, "\n", ("bullet",))
+            continue
+        _insert_inline_markdown(txt, stripped, base_tag="body")
+        txt.insert(tk.END, "\n", ("body",))
+
+    txt.configure(state="disabled")
+
+
+class HelpWindow:
+    """独立双标签帮助窗口：Tab 1 使用说明（help.md），Tab 2 MCP 与 VM 隧道接入（setup.md）。"""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        docs_dir: Path,
+        mcp_port: int = DEFAULT_MCP_PORT,
+        initial_tab: int = 0,
+        on_apply_icon: Callable[[tk.Misc], None] | None = None,
+        on_closed: Callable[[], None] | None = None,
+    ) -> None:
+        self.parent = parent
+        self.docs_dir = Path(docs_dir)
+        self.mcp_port = int(mcp_port or DEFAULT_MCP_PORT)
+        self.on_apply_icon = on_apply_icon
+        self.on_closed = on_closed
+
+        self.win = tk.Toplevel(parent)
+        self.win.title(t("help_window_title"))
+        self.win.geometry("760x560")
+        self.win.minsize(640, 460)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        if self.on_apply_icon is not None:
+            try:
+                self.on_apply_icon(self.win)
+            except Exception:
+                pass
+
+        self.notebook = ttk.Notebook(self.win)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+
+        self.tab_guide = ttk.Frame(self.notebook, padding=4)
+        self.tab_integration = ttk.Frame(self.notebook, padding=4)
+        self.notebook.add(self.tab_guide, text=t("help_tab_guide"))
+        self.notebook.add(self.tab_integration, text=t("help_tab_integration"))
+
+        self.guide_text = self._make_doc_view(self.tab_guide)
+        self.integration_text = self._make_doc_view(self.tab_integration)
+
+        footer = ttk.Frame(self.win, padding=(10, 4, 10, 10))
+        footer.pack(fill="x")
+        ttk.Button(footer, text=t("btn_close"), command=self.close, width=10).pack(side="right")
+
+        self.reload(mcp_port=self.mcp_port)
+        self.select_tab(initial_tab)
+
+    def _make_doc_view(self, container: ttk.Frame) -> tk.Text:
+        txt = tk.Text(
+            container,
+            wrap="char" if current_lang() != "en" else "word",
+            padx=16,
+            pady=12,
+            relief="flat",
+            bg="#ffffff",
+            fg="#1f2937",
+            highlightthickness=0,
+            cursor="arrow",
+        )
+        sb = ttk.Scrollbar(container, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        return txt
+
+    def _read_doc_file(self, filename: str) -> str:
+        lang = "en" if current_lang() == "en" else "zh"
+        cand = self.docs_dir / lang / filename
+        if not cand.is_file():
+            cand = self.docs_dir / "zh" / filename
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8", errors="replace")
+        return ""
+
+    def reload(self, *, mcp_port: int | None = None) -> None:
+        if mcp_port is not None:
+            self.mcp_port = int(mcp_port or DEFAULT_MCP_PORT)
+        guide_md = self._read_doc_file("help.md")
+        setup_md = self._read_doc_file("setup.md")
+        if self.mcp_port != DEFAULT_MCP_PORT and setup_md:
+            setup_md = setup_md.replace(f"127.0.0.1:{DEFAULT_MCP_PORT}", f"127.0.0.1:{self.mcp_port}")
+            setup_md = setup_md.replace(f"`{DEFAULT_MCP_PORT}`", f"`{self.mcp_port}`")
+        render_markdown_into_text(self.guide_text, guide_md)
+        render_markdown_into_text(self.integration_text, setup_md)
+
+    def select_tab(self, index: int) -> None:
+        try:
+            idx = max(0, min(int(index), len(self.notebook.tabs()) - 1))
+            self.notebook.select(idx)
+        except tk.TclError:
+            pass
+
+    def focus(self) -> None:
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except tk.TclError:
+            pass
+        if self.on_closed is not None:
+            self.on_closed()
+
+    def verify_widgets(self) -> list[str]:
+        errors: list[str] = []
+        if len(self.notebook.tabs()) != 2:
+            errors.append(f"help expected 2 tabs, got {len(self.notebook.tabs())}")
+        for idx in range(len(self.notebook.tabs())):
+            try:
+                self.notebook.select(idx)
+                self.win.update_idletasks()
+            except Exception as exc:
+                errors.append(f"help tab {idx} failed: {exc}")
+        if not self.guide_text.get("1.0", "end-1c").strip():
+            errors.append("help guide text empty")
+        if not self.integration_text.get("1.0", "end-1c").strip():
+            errors.append("help integration text empty")
+        return errors
 
 
 def build_mcp_client_snippet(url: str, *, auth_enabled: bool = False, token: str = "") -> str:
@@ -44,6 +245,7 @@ class SettingsWindow:
         on_check_update: Callable[[], None],
         on_download_update: Callable[[], None],
         on_open_logs: Callable[[], None],
+        on_open_help: Callable[[int], None] | None = None,
         on_ui_post: Callable[[Callable[[], None]], None] | None = None,
         on_apply_icon: Callable[[tk.Misc], None] | None = None,
         on_closed: Callable[[], None] | None = None,
@@ -60,9 +262,11 @@ class SettingsWindow:
         self.on_check_update = on_check_update
         self.on_download_update = on_download_update
         self.on_open_logs = on_open_logs
+        self.on_open_help = on_open_help
         self.on_ui_post = on_ui_post
         self.on_apply_icon = on_apply_icon
         self.on_closed = on_closed
+        self._fallback_help_win: HelpWindow | None = None
 
         self.win = tk.Toplevel(parent)
         self.win.title(t("settings_title"))
@@ -214,6 +418,14 @@ class SettingsWindow:
         ttk.Button(actions, text=t("btn_set_active"), command=self._set_active_device).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text=t("btn_test_device"), command=self._test_device).pack(side="left")
 
+    def _display_switch_name(self, dev: dict[str, Any]) -> str:
+        raw = str(dev.get("name") or "").strip()
+        if raw:
+            return raw
+        if str(dev.get("id") or "") == "default":
+            return t("default_switch_name")
+        return str(dev.get("id") or t("default_switch_name"))
+
     def _refresh_devices_list(self) -> None:
         self.cfg = self.manager.get_config()
         devices = self.cfg.get("devices") or []
@@ -222,7 +434,7 @@ class SettingsWindow:
         for dev in devices:
             mark = "* " if dev["id"] == active_id else "  "
             ep = (dev.get("options") or {}).get("port") or "--"
-            self.dev_listbox.insert(tk.END, f"{mark}{dev['name']} ({ep})")
+            self.dev_listbox.insert(tk.END, f"{mark}{self._display_switch_name(dev)} ({ep})")
         try:
             candidates = self.manager.list_serial_candidates()
             self.dev_port_combo["values"] = candidates
@@ -237,7 +449,7 @@ class SettingsWindow:
         opts = dev.get("options") or {}
         guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
         self.dev_id_var.set(str(dev.get("id") or ""))
-        self.dev_name_var.set(str(dev.get("name") or ""))
+        self.dev_name_var.set(self._display_switch_name(dev))
         self.dev_driver_var.set(str(dev.get("driver") or "serial_ch340_4b"))
         self.dev_port_var.set(str(opts.get("port") or ""))
         self.dev_baud_var.set(str(opts.get("baud", 9600)))
@@ -261,7 +473,7 @@ class SettingsWindow:
         n = len(devices) + 1
         new_dev = {
             "id": f"switch-{n}",
-            "name": f"USB Switch {n}",
+            "name": t("default_switch_name_n", n=n),
             "driver": "serial_ch340_4b",
             "options": dict(DEFAULT_SERIAL_OPTIONS),
             "guard": dict(DEFAULT_DEVICE_GUARD),
@@ -287,9 +499,14 @@ class SettingsWindow:
             return
         old_id = devices[self.selected_dev_idx]["id"]
         new_id = self.dev_id_var.get().strip() or old_id
+        entered_name = self.dev_name_var.get().strip()
+        if new_id == "default" and entered_name in ("", t("default_switch_name")):
+            stored_name = ""
+        else:
+            stored_name = entered_name or new_id
         devices[self.selected_dev_idx] = {
             "id": new_id,
-            "name": self.dev_name_var.get().strip() or new_id,
+            "name": stored_name,
             "driver": self.dev_driver_var.get().strip() or "serial_ch340_4b",
             "options": {
                 "port": self.dev_port_var.get().strip(),
@@ -352,38 +569,43 @@ class SettingsWindow:
         root = self.tab_mcp
         root.columnconfigure(1, weight=1)
 
+        self.mcp_enabled_var = tk.BooleanVar(value=True)
         self.mcp_port_var = tk.StringVar()
         self.mcp_status_var = tk.StringVar()
         self.mcp_auth_var = tk.BooleanVar(value=False)
         self.mcp_token_mask_var = tk.StringVar()
 
-        ttk.Label(root, text=t("lbl_mcp_listen")).grid(row=0, column=0, sticky="w", pady=5, padx=(0, 8))
-        ttk.Label(root, text="127.0.0.1 (Loopback Only)").grid(row=0, column=1, sticky="w", pady=5)
-
-        ttk.Label(root, text=t("lbl_mcp_port")).grid(row=1, column=0, sticky="w", pady=5, padx=(0, 8))
-        ttk.Entry(root, textvariable=self.mcp_port_var, width=16).grid(row=1, column=1, sticky="w", pady=5)
-
-        ttk.Label(root, text=t("lbl_mcp_status")).grid(row=2, column=0, sticky="w", pady=5, padx=(0, 8))
-        ttk.Label(root, textvariable=self.mcp_status_var).grid(row=2, column=1, sticky="w", pady=5)
-
-        ttk.Checkbutton(root, text=t("lbl_mcp_auth"), variable=self.mcp_auth_var).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(8, 4)
+        ttk.Checkbutton(root, text=t("lbl_mcp_enabled"), variable=self.mcp_enabled_var).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(4, 6)
         )
 
-        ttk.Label(root, text=t("lbl_mcp_token")).grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
-        ttk.Label(root, textvariable=self.mcp_token_mask_var).grid(row=4, column=1, sticky="w", pady=4)
+        ttk.Label(root, text=t("lbl_mcp_listen")).grid(row=1, column=0, sticky="w", pady=5, padx=(0, 8))
+        ttk.Label(root, text="127.0.0.1 (Loopback Only)").grid(row=1, column=1, sticky="w", pady=5)
+
+        ttk.Label(root, text=t("lbl_mcp_port")).grid(row=2, column=0, sticky="w", pady=5, padx=(0, 8))
+        ttk.Entry(root, textvariable=self.mcp_port_var, width=16).grid(row=2, column=1, sticky="w", pady=5)
+
+        ttk.Label(root, text=t("lbl_mcp_status")).grid(row=3, column=0, sticky="w", pady=5, padx=(0, 8))
+        ttk.Label(root, textvariable=self.mcp_status_var).grid(row=3, column=1, sticky="w", pady=5)
+
+        ttk.Checkbutton(root, text=t("lbl_mcp_auth"), variable=self.mcp_auth_var).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(8, 4)
+        )
+
+        ttk.Label(root, text=t("lbl_mcp_token")).grid(row=5, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Label(root, textvariable=self.mcp_token_mask_var).grid(row=5, column=1, sticky="w", pady=4)
 
         tok_btns = ttk.Frame(root)
-        tok_btns.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 10))
+        tok_btns.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 10))
         ttk.Button(tok_btns, text=t("btn_apply_mcp"), command=self._apply_mcp).pack(side="left", padx=(0, 6))
         ttk.Button(tok_btns, text=t("btn_gen_token"), command=self._gen_token).pack(side="left", padx=(0, 6))
         ttk.Button(tok_btns, text=t("btn_copy_token"), command=self._copy_token).pack(side="left", padx=(0, 6))
         ttk.Button(tok_btns, text=t("btn_clear_token"), command=self._clear_token).pack(side="left")
 
-        ttk.Separator(root, orient="horizontal").grid(row=6, column=0, columnspan=2, sticky="ew", pady=10)
+        ttk.Separator(root, orient="horizontal").grid(row=7, column=0, columnspan=2, sticky="ew", pady=10)
 
         copy_btns = ttk.Frame(root)
-        copy_btns.grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
+        copy_btns.grid(row=8, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Button(copy_btns, text=t("btn_copy_win_mcp"), command=self._copy_win_mcp_cfg).pack(side="left", padx=(0, 8))
         ttk.Button(copy_btns, text=t("btn_copy_vm_mcp"), command=self._copy_vm_mcp_cfg).pack(side="left", padx=(0, 8))
         ttk.Button(copy_btns, text=t("btn_open_docs"), command=self._open_docs_window).pack(side="left")
@@ -391,6 +613,7 @@ class SettingsWindow:
     def _refresh_mcp_view(self) -> None:
         mcp_cfg = self.cfg.get("mcp") or {}
         snap = self.mcp_server.status_snapshot()
+        self.mcp_enabled_var.set(bool(mcp_cfg.get("enabled", True)))
         self.mcp_port_var.set(str(mcp_cfg.get("port", DEFAULT_MCP_PORT)))
         self.mcp_auth_var.set(bool(mcp_cfg.get("auth_enabled", False)))
         if snap.get("running"):
@@ -410,20 +633,32 @@ class SettingsWindow:
         except ValueError as exc:
             messagebox.showerror(t("settings_title"), str(exc), parent=self.win)
             return
+        enabled = bool(self.mcp_enabled_var.get())
         auth_enabled = bool(self.mcp_auth_var.get())
         old_port = int(self.mcp_server.status_snapshot().get("port") or DEFAULT_MCP_PORT)
         prev_online_keys = {
             item["key"] for item in (self.tunnel_manager.summary().get("items") or []) if item.get("connected")
         }
 
-        # 先热重启 MCP 服务，确保绑定端口已切换后再保存配置并同步 tunnel_manager
+        if not enabled:
+            self.mcp_server.stop()
+            self.cfg.setdefault("mcp", {})["enabled"] = False
+            self.cfg["mcp"]["port"] = port
+            self.cfg["mcp"]["auth_enabled"] = auth_enabled
+            self.on_config_saved(self.cfg)
+            self._refresh_mcp_view()
+            self._set_status(t("mcp_stopped"))
+            return
+
+        # 先启动/热重启 MCP 服务，确保绑定端口已切换后再保存配置并同步 tunnel_manager
         ok, msg = self.mcp_server.restart(port=port, auth_enabled=auth_enabled)
         if not ok:
             self._refresh_mcp_view()
             self._set_status(f"MCP error: {msg}")
             return
 
-        self.cfg.setdefault("mcp", {})["port"] = port
+        self.cfg.setdefault("mcp", {})["enabled"] = True
+        self.cfg["mcp"]["port"] = port
         self.cfg["mcp"]["auth_enabled"] = auth_enabled
         self.on_config_saved(self.cfg)
         self._refresh_mcp_view()
@@ -480,21 +715,28 @@ class SettingsWindow:
         self._copy_text(snippet)
 
     def _open_docs_window(self) -> None:
-        lang = "en" if current_lang() == "en" else "zh"
-        doc_path = self.docs_dir / lang / "setup.md"
-        if not doc_path.is_file():
-            doc_path = self.docs_dir / "zh" / "setup.md"
-        content = doc_path.read_text(encoding="utf-8", errors="replace") if doc_path.is_file() else ""
-        dlg = tk.Toplevel(self.win)
-        dlg.title(t("docs_window_title"))
-        dlg.geometry("720x520")
-        txt = tk.Text(dlg, wrap="word", padx=12, pady=12)
-        sb = ttk.Scrollbar(dlg, orient="vertical", command=txt.yview)
-        txt.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        txt.pack(side="left", fill="both", expand=True)
-        txt.insert("1.0", content)
-        txt.configure(state="disabled")
+        if self.on_open_help is not None:
+            self.on_open_help(1)
+            return
+        port = int(self.mcp_server.status_snapshot().get("port") or DEFAULT_MCP_PORT)
+        if self._fallback_help_win is not None:
+            try:
+                if self._fallback_help_win.win.winfo_exists():
+                    self._fallback_help_win.reload(mcp_port=port)
+                    self._fallback_help_win.select_tab(1)
+                    self._fallback_help_win.focus()
+                    return
+            except tk.TclError:
+                pass
+        self._fallback_help_win = HelpWindow(
+            self.win,
+            docs_dir=self.docs_dir,
+            mcp_port=port,
+            initial_tab=1,
+            on_apply_icon=self.on_apply_icon,
+            on_closed=lambda: setattr(self, "_fallback_help_win", None),
+        )
+        self._fallback_help_win.focus()
 
     # ---------------- Tab 3: VM 隧道 ----------------
 

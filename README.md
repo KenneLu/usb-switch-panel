@@ -1,17 +1,17 @@
-# USB Switch Panel (v1.0.0)
+# USB Switch Panel (v1.0.1)
 
-[中文文档](README.zh-CN.md) | [MCP Setup Guide](docs/en/setup.md) | [Changelog](CHANGELOG.md)
+[中文文档](README.zh-CN.md) | [User Guide](docs/en/help.md) | [MCP Setup Guide](docs/en/setup.md) | [Changelog](CHANGELOG.md)
 
-**USB Switch Panel** (`usb-switch-panel`) is a Windows system-tray single-owner power-switch proxy with a built-in **Streamable HTTP MCP** server, **VM SSH reverse tunnel** manager, extensible hardware driver layer, and an industrial dark-theme control panel.
+**USB Switch Panel** (`usb-switch-panel`) is a Windows system-tray USB switch control panel with a built-in **Streamable HTTP MCP** server, **VM SSH reverse tunnel** manager, extensible hardware driver layer, and built-in bilingual help.
 
 ## Core Capabilities
 
-- **Single-Owner Proxy & Zero Port Contention**: Acts as the sole owner accessing the hardware switch on Windows while synchronizing state across the tray icon, quick control panel, local Windows MCP clients, and Linux VM clients.
+- **Unified Switch Control & On-Demand Serial I/O**: Opens the serial port only during active commands and releases it immediately after each transaction, synchronizing live state across the tray icon, quick control panel, local Windows MCP clients, and Linux VM clients.
 - **Extensible Hardware Driver Layer (`src/drivers/`)**: Protocol-agnostic `SwitchDriver` abstraction. Ships with hardened `serial_ch340_4b` (9600 8N1 4-byte frame, zero `FlushFileBuffers`, isolated short-lived worker process with 5-second hard wall-clock timeout and PID create-time verification against OS PID reuse) plus an offline `mock` driver for CI and tests.
-- **Built-in Streamable HTTP MCP Server**: Listens strictly on `127.0.0.1:23380` (configurable) with `Host` / `Origin` / `Content-Type` / 1 MiB body security guards, optional Bearer Token authentication stored separately in `mcp.token`, `/healthz` endpoint, and 6 switch tools (`switch_list_devices`, `switch_status`, `switch_on`, `switch_off`, `switch_toggle`, `switch_cycle`).
+- **Built-in Streamable HTTP MCP Server**: Can be toggled on or off in Settings; listens strictly on `127.0.0.1:23380` (configurable) with `Host` / `Origin` / `Content-Type` / 1 MiB body security guards, optional Bearer Token authentication stored separately in `mcp.token`, `/healthz` endpoint, and 6 switch tools (`switch_list_devices`, `switch_status`, `switch_on`, `switch_off`, `switch_toggle`, `switch_cycle`).
 - **VM SSH Reverse Tunneling**: Powered by `template.tunnel_kit`, forwards the local MCP server to Linux VMs (default `127.0.0.1:22380`) with three-tier health probing, exponential backoff recovery, and exact argument-level bounded process stop.
-- **Hardware Safety Guards**: Serial per-resource locking decoupled from fast read-only state snapshots, 5-second minimum interval, 10-second off-to-on discharge protection, 10-minute sliding-window rate limit (with dual-quota pre-check before `switch_cycle`), persistent `switch_state.json`, and one-click Manual Lock blocking external MCP writes.
-- **Complete Tray Tooling**: Single-instance silent handoff, Windows startup toggle, bilingual UI (Chinese / English), four-layer temp-directory hygiene, crash logs under `logs/crash/`, and three-stage GitHub Releases self-update with SHA-256 verification.
+- **Switch Safety Guards**: Serial per-resource locking decoupled from fast read-only state snapshots, 5-second minimum interval, 10-second minimum off-to-on interval, 10-minute sliding-window rate limit (with dual-quota pre-check before `switch_cycle`), and persistent `switch_state.json`.
+- **Complete Tray Tooling**: Single-instance silent handoff, Windows startup toggle, built-in dual-tab Help window (User Guide + MCP & VM Tunnel Setup), bilingual UI (Chinese / English), four-layer temp-directory hygiene, crash logs under `logs/crash/`, and three-stage GitHub Releases self-update with SHA-256 verification.
 
 ## Installation & Usage
 
@@ -69,7 +69,7 @@ The build runs template sync verification, temp-directory leak gate self-check, 
 | Online Updater | adopt | Distributed via GitHub Releases with SHA-256 verification and local `ota_test` | Active |
 | SSH Tunnel (`tunnel_kit`) | adopt | Exposes local MCP switch control to Linux VMs via reverse forwarding | Active |
 | External Service Link (`service_link`) | N/A | The MCP HTTP server runs in-process with the tray app; no separate external daemon is adopted | Revisit if split into an independent headless Windows service |
-| Project Workspace | N/A | Controls host-attached power switches globally rather than per-project workspaces | Revisit if per-workspace hardware profiles are introduced |
+| Project Workspace | N/A | Controls host-attached USB switches globally rather than per-project workspaces | Revisit if per-workspace hardware profiles are introduced |
 | Stdio MCP (`mcp_kit`) | N/A | Uses service-style Streamable HTTP MCP (`src/mcp_http_server.py`) to serve multiple Windows and VM clients concurrently | Revisit if a headless stdio CLI MCP mode is needed |
 | `docs/` Directory | adopt | Ships bilingual integration guides readable in-app and packaged in releases | Active |
 | `skills/` Directory | N/A | Capabilities are exposed directly via standard MCP tools without extra runtime skill scripts | Revisit if host-agent orchestration scripts are added |
