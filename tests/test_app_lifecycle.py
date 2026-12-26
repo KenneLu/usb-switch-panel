@@ -316,6 +316,134 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
             else:
                 os.environ["USB_SWITCH_PANEL_NO_ERROR_DIALOG"] = orig_env
 
+    def test_notify_logs_balloon_error_echoes_settings_and_quns_fallback(self) -> None:
+        import threading
+        from tkinter import messagebox
+        import main as app_main
+
+        with _cleanup.scratch("notify-quns") as td:
+            root_dir = Path(td)
+            logs: list[str] = []
+            app = app_main.SwitchPanelApp(
+                log=lambda *parts: logs.append(" ".join(str(p) for p in parts)),
+                open_log_dir=lambda: None,
+                start_minimized=True,
+                config_path=root_dir / "config.json",
+                state_path=root_dir / "state.json",
+                token_path=root_dir / "mcp.token",
+                runtime_path=root_dir / "runtime.json",
+            )
+            echoed: list[str] = []
+            ui_queue: list[object] = []
+            is_open_tids: list[int] = []
+            shown_dialogs: list[tuple[str, str]] = []
+            main_tid = threading.get_ident()
+
+            class _FakeSettings:
+                win = type("W", (), {"winfo_exists": staticmethod(lambda: True)})()
+
+                def set_status(self, m: str) -> None:
+                    echoed.append(m)
+
+            class _BrokenTray:
+                def notify(self, _m: str, _t: str) -> None:
+                    raise RuntimeError("balloon api unavailable")
+
+            orig_is_open = app._is_settings_open
+
+            def _spied_is_open() -> bool:
+                is_open_tids.append(threading.get_ident())
+                return orig_is_open()
+
+            app._is_settings_open = _spied_is_open  # type: ignore[method-assign]
+            app.ui_post = lambda fn: ui_queue.append(fn)  # type: ignore[method-assign]
+            app._settings_win = _FakeSettings()
+            app.tray_icon = _BrokenTray()
+
+            orig_quns = app_main._query_windows_notification_state
+            orig_flow = app_main.update_ui.run_check_flow
+            orig_showinfo = messagebox.showinfo
+            orig_env = os.environ.get("USB_SWITCH_PANEL_NO_ERROR_DIALOG")
+            try:
+                messagebox.showinfo = lambda title, msg, **_kw: shown_dialogs.append((str(title), str(msg))) or "ok"
+
+                # 1. 气泡异常写日志不吞错 + 回显设置窗状态栏（经 ui_post 投递）
+                app_main._query_windows_notification_state = lambda: 5
+                ok = app.notify("test msg 1")
+                self.assertFalse(ok)
+                while ui_queue:
+                    ui_queue.pop(0)()
+                self.assertEqual(echoed, ["test msg 1"])
+                self.assertTrue(any("tray balloon failed" in ln for ln in logs), logs)
+
+                # 2. 后台线程触发 _notify_check：绝不在后台线程直接调 _is_settings_open()，改由 ui_post 在主 UI 线程拦截
+                app.tray_icon = type("OkTray", (), {"notify": lambda self, _m, _t: None})()
+                app_main._query_windows_notification_state = lambda: 2
+                os.environ.pop("USB_SWITCH_PANEL_NO_ERROR_DIALOG", None)
+                bg_tids: list[int] = []
+
+                def _threaded_flow(_check, notify_fn, _ver, **_kw):
+                    def _bg() -> None:
+                        bg_tids.append(threading.get_ident())
+                        notify_fn("正在检查更新…")
+                        notify_fn("已是最新版本（1.0.2）")
+
+                    th = threading.Thread(target=_bg)
+                    th.start()
+                    th.join(timeout=3.0)
+
+                app_main.update_ui.run_check_flow = _threaded_flow
+
+                # 2a. 设置窗已打开：后台线程不得调用 _is_settings_open；主线程执行 ui_post 回调时检测到设置窗已开 -> 不弹窗
+                is_open_tids.clear()
+                shown_dialogs.clear()
+                ui_queue.clear()
+                app._settings_win = _FakeSettings()
+                app.check_update_async(from_tray=True)
+                self.assertEqual(len(bg_tids), 1)
+                self.assertNotEqual(bg_tids[0], main_tid)
+                self.assertEqual(is_open_tids, [], "background update-check thread must never call _is_settings_open()")
+                while ui_queue:
+                    ui_queue.pop(0)()
+                self.assertEqual(is_open_tids, [main_tid])
+                self.assertEqual(shown_dialogs, [])
+                self.assertTrue(any("Windows notification state=2" in ln for ln in logs), logs)
+
+                # 2b. 设置窗未打开 + QUNS_BUSY(2)：主线程执行兜底弹窗，且仅弹最终结果 1 次
+                is_open_tids.clear()
+                shown_dialogs.clear()
+                ui_queue.clear()
+                app._settings_win = None
+                app.check_update_async(from_tray=True)
+                self.assertEqual(is_open_tids, [])
+                while ui_queue:
+                    ui_queue.pop(0)()
+                self.assertEqual(is_open_tids, [main_tid])
+                self.assertEqual([m for _, m in shown_dialogs], ["已是最新版本（1.0.2）"])
+
+                # 3. 设 USB_SWITCH_PANEL_NO_ERROR_DIALOG=1 或从设置窗触发时绝不弹兜底框
+                shown_dialogs.clear()
+                ui_queue.clear()
+                os.environ["USB_SWITCH_PANEL_NO_ERROR_DIALOG"] = "1"
+                app.check_update_async(from_tray=True)
+                while ui_queue:
+                    ui_queue.pop(0)()
+                self.assertEqual(shown_dialogs, [])
+
+                os.environ.pop("USB_SWITCH_PANEL_NO_ERROR_DIALOG", None)
+                app.check_update_async(from_tray=False)
+                while ui_queue:
+                    ui_queue.pop(0)()
+                self.assertEqual(shown_dialogs, [])
+            finally:
+                messagebox.showinfo = orig_showinfo
+                app_main._query_windows_notification_state = orig_quns
+                app_main.update_ui.run_check_flow = orig_flow
+                if orig_env is None:
+                    os.environ.pop("USB_SWITCH_PANEL_NO_ERROR_DIALOG", None)
+                else:
+                    os.environ["USB_SWITCH_PANEL_NO_ERROR_DIALOG"] = orig_env
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -150,6 +150,51 @@ class TestTunnelManager(unittest.TestCase):
         self.assertTrue(own_adopted.terminated)
         self.assertFalse(unrelated_tunnel.terminated)
 
+    def test_disconnect_targets_explicit_local_port_and_sync_targets_stops_stale_owned(self) -> None:
+        port_box = [23381]
+        owned_proc = _FakeProc(exit_code=None)
+        old_port_adopted = _FakePsProc(
+            2001,
+            ["ssh.exe", "-N", "-p", "2222", "-R", "127.0.0.1:22380:127.0.0.1:23381", "--", "dev@vm.example.local"],
+        )
+        new_port_proc = _FakePsProc(
+            2002,
+            ["ssh.exe", "-N", "-p", "2222", "-R", "127.0.0.1:22380:127.0.0.1:23380", "--", "dev@vm.example.local"],
+        )
+        unrelated_tunnel = _FakePsProc(
+            2003,
+            ["ssh.exe", "-N", "-p", "2222", "-R", "127.0.0.1:22333:127.0.0.1:2333", "--", "dev@vm.example.local"],
+        )
+        remote_up = [False]
+
+        def _spawn(_cmd):
+            remote_up[0] = True
+            return owned_proc
+
+        tm = TunnelManager(
+            local_port_getter=lambda: port_box[0],
+            local_health_fn=lambda _p: True,
+            remote_probe_fn=lambda _t, _lp: remote_up[0],
+            spawn_fn=_spawn,
+            process_iter_fn=lambda: [old_port_adopted, new_port_proc, unrelated_tunnel],
+        )
+        tm.sync_targets([self.target])
+        ok, _ = tm.connect_target(self.target, wait_verify_s=0.5)
+        self.assertTrue(ok)
+        self.assertFalse(owned_proc.terminated)
+
+        # 模拟 MCP 已切到新端口 23380 且配置目标被清空 -> sync_targets([]) 立即停掉已托管 owned 进程
+        port_box[0] = 23380
+        tm.sync_targets([])
+        self.assertTrue(owned_proc.terminated)
+
+        # 再按旧目标快照与 old_port=23381 清理收养态 -> 精准停旧端口，不动新端口与无关隧道
+        tm.disconnect_targets([self.target], stop_adopted=True, local_port=23381)
+        self.assertTrue(old_port_adopted.terminated)
+        self.assertFalse(new_port_proc.terminated)
+        self.assertFalse(unrelated_tunnel.terminated)
+        self.assertEqual(tm.summary()["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

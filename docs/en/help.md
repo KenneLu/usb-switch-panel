@@ -33,13 +33,17 @@ Closing the control panel hides it to the system tray rather than exiting the ap
 
 ## 3. Safety Intervals and Rate Limits
 
-To prevent accidental rapid toggling or runaway automation loops, each switch enforces three configurable guards under **Settings -> Switches & Drivers**:
+To prevent accidental rapid toggling or runaway automation loops, each switch enforces four configurable guards under **Settings -> Switches & Drivers**:
 
 - **Min Interval (default 5 s)**: Minimum time between any two consecutive switch changes.
 - **Min Off-to-On Interval (default 10 s)**: Minimum wait after turning the switch OFF before turning it ON again; off-then-on cycles also honor this lower bound.
-- **Max Ops / 10 min (default 5)**: Maximum switch changes allowed in a rolling 10-minute window. Off-then-on cycles pre-check for 2 available slots before sending OFF so the switch is never left turned off due to quota exhaustion.
+- **Max Ops / 10 min (default 20)**: Maximum switch changes allowed in a rolling 10-minute window. Off-then-on cycles pre-check for 2 available slots before sending OFF so the switch is never left turned off due to quota exhaustion.
+- **Status Cache TTL (default 2 s)**: External high-frequency status queries reuse a recent healthy hardware read within 2 seconds instead of repeatedly opening the serial port; clicking **Refresh** in the panel or tray always queries hardware directly.
+- **Concurrent Write Protection**: Only one write action can run on a switch at a time. A second concurrent write is rejected immediately with a busy status and estimated remaining time rather than queueing indefinitely.
 
-Read-only status queries are exempt from intervals and rate limits. Guard timestamps persist in `switch_state.json` across restarts.
+Read-only status queries are exempt from write rate limits. Guard timestamps persist in `switch_state.json` across restarts.
+
+If you ever lose track of safe values, click **Restore Defaults** under **Settings -> Switches & Drivers** (keeps the switch name and COM port) or **Reset to Defaults…** under **Settings -> General & Update** to restore recommended factory settings.
 
 ## 4. Troubleshooting
 

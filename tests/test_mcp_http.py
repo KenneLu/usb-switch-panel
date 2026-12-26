@@ -139,7 +139,7 @@ class TestMcpHttpServer(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body)["result"], {})
 
-                # 3. tools/list 必须暴露全部 6 个工具且描述不含电源/锁定耦合词
+                # 3. tools/list 必须暴露全部 7 个工具，描述不含电源/锁定耦合词，且强化 force 防 AI 滥用
                 code, _, body = _raw_http(
                     port, "POST", "/mcp",
                     headers={"Content-Type": "application/json"},
@@ -149,11 +149,27 @@ class TestMcpHttpServer(unittest.TestCase):
                 tool_names = {item["name"] for item in tools_list}
                 self.assertEqual(
                     tool_names,
-                    {"switch_list_devices", "switch_status", "switch_on", "switch_off", "switch_toggle", "switch_cycle"},
+                    {
+                        "switch_get_policy",
+                        "switch_list_devices",
+                        "switch_status",
+                        "switch_on",
+                        "switch_off",
+                        "switch_toggle",
+                        "switch_cycle",
+                    },
                 )
                 joined_desc = " ".join(json.dumps(item, ensure_ascii=False) for item in tools_list).lower()
                 for forbidden in ("power", "vbus", "discharge", "manual lock", "manual_lock"):
                     self.assertNotIn(forbidden, joined_desc)
+                by_name = {item["name"]: item for item in tools_list}
+                pol_desc = by_name["switch_get_policy"]["description"].lower()
+                for kw in ("config", "policy", "rate limit", "cooldown", "quota"):
+                    self.assertIn(kw, pol_desc)
+                force_desc = by_name["switch_on"]["inputSchema"]["properties"]["force"]["description"].lower()
+                self.assertIn("busy", force_desc)
+                self.assertIn("must not", force_desc)
+                self.assertIn("force", by_name["switch_status"]["inputSchema"]["properties"])
 
                 # 3b. /healthz 正常返回且不含 manual_lock 字段
                 code_h, _, body_h = _raw_http(port, "GET", "/healthz")
@@ -161,6 +177,38 @@ class TestMcpHttpServer(unittest.TestCase):
                 health_obj = json.loads(body_h)
                 self.assertTrue(health_obj["ok"])
                 self.assertNotIn("manual_lock", health_obj)
+
+                # 3c. switch_get_policy 返回完整配置、规范与实时配额；未知 device_id 返回 DEVICE_NOT_FOUND
+                code, _, body = _raw_http(
+                    port, "POST", "/mcp",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({
+                        "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                        "params": {"name": "switch_get_policy", "arguments": {}},
+                    }).encode("utf-8"),
+                )
+                self.assertEqual(code, 200)
+                pol_res = json.loads(body)["result"]
+                self.assertFalse(pol_res["isError"])
+                pol_data = pol_res["structuredContent"]
+                self.assertTrue(pol_data["ok"])
+                self.assertIn("policy", pol_data)
+                self.assertEqual(pol_data["policy"]["cycle_quota_cost"], 2)
+                self.assertIn("BUSY", pol_data["policy"]["error_codes"])
+                self.assertEqual(pol_data["devices"][0]["device_id"], "dev1")
+                self.assertIn("ops_remaining_in_window", pol_data["devices"][0]["live"])
+
+                code, _, body = _raw_http(
+                    port, "POST", "/mcp",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({
+                        "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                        "params": {"name": "switch_get_policy", "arguments": {"device_id": "unknown-id"}},
+                    }).encode("utf-8"),
+                )
+                pol_miss = json.loads(body)["result"]
+                self.assertTrue(pol_miss["isError"])
+                self.assertEqual(pol_miss["structuredContent"]["error_code"], "DEVICE_NOT_FOUND")
 
                 # 4. tools/call switch_on 成功
                 code, _, body = _raw_http(
@@ -207,6 +255,7 @@ class TestMcpHttpServer(unittest.TestCase):
                 # 6. resources/list & resources/read & prompts/list & prompts/get
                 for method, params in (
                     ("resources/list", {}),
+                    ("resources/read", {"uri": "usb-switch://config/policy"}),
                     ("resources/read", {"uri": "usb-switch://status/current"}),
                     ("resources/read", {"uri": "usb-switch://docs/setup-zh"}),
                     ("prompts/list", {}),
@@ -218,7 +267,12 @@ class TestMcpHttpServer(unittest.TestCase):
                         body=json.dumps({"jsonrpc": "2.0", "id": 9, "method": method, "params": params}).encode("utf-8"),
                     )
                     self.assertEqual(code, 200)
-                    self.assertIn("result", json.loads(body))
+                    parsed_res = json.loads(body)
+                    self.assertIn("result", parsed_res)
+                    if method == "prompts/get":
+                        prompt_txt = parsed_res["result"]["messages"][0]["content"]["text"]
+                        self.assertIn("switch_get_policy", prompt_txt)
+                        self.assertIn("force=true", prompt_txt)
 
                 # 7. DELETE /mcp
                 code, _, body = _raw_http(port, "DELETE", "/mcp", headers={"mcp-session-id": sid})
@@ -250,13 +304,28 @@ class TestMcpHttpServer(unittest.TestCase):
                 )
                 self.assertEqual(code, 401)
 
-                # 正确 Bearer token -> 200
-                code, _, _ = _raw_http(
+                # 正确 Bearer token -> 200，且 switch_get_policy / config/policy 零敏感泄露（不含 token 或 SSH 凭据）
+                srv.tunnel_summary_getter = lambda: {
+                    "total": 1,
+                    "online": 1,
+                    "any_online": True,
+                    "items": [{"name": "VM-Secret", "user": "secret_ssh_user", "host": "10.99.88.77", "key": r"C:\keys\id_secret"}],
+                }
+                code, _, body = _raw_http(
                     port, "POST", "/mcp",
                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
+                    body=json.dumps({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "switch_get_policy", "arguments": {}},
+                    }).encode("utf-8"),
                 )
                 self.assertEqual(code, 200)
+                raw_pol = body.decode("utf-8")
+                for secret in (token, "secret_ssh_user", "10.99.88.77", "id_secret"):
+                    self.assertNotIn(secret, raw_pol)
+                pol_sc = json.loads(raw_pol)["result"]["structuredContent"]
+                self.assertTrue(pol_sc["mcp"]["auth_required"])
+                self.assertEqual(pol_sc["tunnels"], {"total": 1, "online": 1, "any_online": True})
 
                 # 端口冲突不崩溃，stop() 后清空 last_error
                 conflict_srv = McpHttpServer(_mgr, port=port)

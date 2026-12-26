@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 
 from template.appconfig import APP_ID, VERSION
 
-from switch_manager import DEFAULT_MCP_PORT, SwitchManager
+from switch_manager import DEFAULT_MCP_PORT, DEFAULT_STATUS_CACHE_TTL_S, SwitchManager
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26")
 LATEST_PROTOCOL_VERSION = "2025-03-26"
@@ -130,16 +130,43 @@ def negotiate_protocol_version(requested: str | None) -> str:
 
 def _tool_definitions() -> list[dict[str, Any]]:
     common_target = {
-        "device_id": {"type": "string", "description": "Optional configured device ID; defaults to active device."},
+        "device_id": {"type": "string", "description": "Optional configured switch ID; defaults to active switch."},
         "port": {"type": "string", "description": "Optional serial port name (e.g. COM port); fails with PORT_MISMATCH if unbound."},
         "caller": {"type": "string", "description": "Optional caller identifier shown on the control panel."},
     }
     common_write = {
         **common_target,
-        "auto_wait": {"type": "boolean", "default": True, "description": "Wait automatically for hardware cooldown when true."},
-        "force": {"type": "boolean", "default": False, "description": "Bypass cooldown and sliding-window rate guard when true."},
+        "auto_wait": {"type": "boolean", "default": True, "description": "Wait automatically for interval cooldown when true."},
+        "force": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "EMERGENCY OVERRIDE ONLY (default false). Bypasses cooldown, sliding-window rate limits, "
+                "and historical stuck-PID checks (NEVER bypasses active hardware lock BUSY). "
+                "AI agents MUST NOT set force=true automatically to retry after RATE_LIMITED, COOLDOWN_ACTIVE, "
+                "or BUSY — wait or ask the human user for explicit confirmation first."
+            ),
+        },
     }
     return [
+        {
+            "name": "switch_get_policy",
+            "description": (
+                "Read-only tool returning tool config, concurrency policy, rate limits, cooldowns, "
+                "status cache TTL, cycle rules, and live quota for managed USB switches. "
+                "Call this first before writing to understand limits and avoid unnecessary retries."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": {
+                        "type": "string",
+                        "description": "Optional configured switch ID; omit to inspect all switches.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
         {
             "name": "switch_list_devices",
             "description": "List all configured USB switches, active switch, cached states, and remaining cooldowns.",
@@ -147,34 +174,51 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "switch_status",
-            "description": "Query the current on/off state of a USB switch. Read-only and exempt from rate limits.",
+            "description": (
+                "Query the current on/off state of a USB switch. Read-only and exempt from write rate limits; "
+                "external refresh=true calls coalesce recent healthy hardware reads within status_cache_ttl_s "
+                "and return a cached snapshot with busy=true during an active write."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     **common_target,
-                    "refresh": {"type": "boolean", "default": True, "description": "Query hardware when true; return cached snapshot when false."},
+                    "refresh": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Query hardware (subject to short-term cache TTL) when true; return cached snapshot when false.",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "EMERGENCY OVERRIDE ONLY (default false). Bypasses short-term status cache TTL to force "
+                            "a direct hardware read, and returns BUSY if an active write holds the switch. "
+                            "AI agents MUST NOT enable force=true in polling loops; use only when explicitly requested by the human user."
+                        ),
+                    },
                 },
                 "additionalProperties": False,
             },
         },
         {
             "name": "switch_on",
-            "description": "Turn the target USB switch ON with interval and rate guards.",
+            "description": "Turn the target USB switch ON with interval, rate-limit, and non-blocking BUSY guards.",
             "inputSchema": {"type": "object", "properties": common_write, "additionalProperties": False},
         },
         {
             "name": "switch_off",
-            "description": "Turn the target USB switch OFF with interval and rate guards.",
+            "description": "Turn the target USB switch OFF with interval, rate-limit, and non-blocking BUSY guards.",
             "inputSchema": {"type": "object", "properties": common_write, "additionalProperties": False},
         },
         {
             "name": "switch_toggle",
-            "description": "Toggle the on/off state of the target USB switch.",
+            "description": "Toggle the on/off state of the target USB switch with interval, rate-limit, and BUSY guards.",
             "inputSchema": {"type": "object", "properties": common_write, "additionalProperties": False},
         },
         {
             "name": "switch_cycle",
-            "description": "Safely run an OFF -> wait -> ON switch cycle with dual-quota pre-check.",
+            "description": "Safely run an OFF -> wait -> ON switch cycle with dual-quota pre-check and non-blocking BUSY guard.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -191,7 +235,7 @@ def _prompt_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "control_switch",
-            "description": "Guided workflow to safely inspect, toggle, or cycle a managed USB switch.",
+            "description": "Guided workflow to inspect switch policy/quota first, then safely query, toggle, or cycle a managed USB switch.",
             "arguments": [
                 {"name": "action", "description": "status | on | off | toggle | cycle", "required": False},
                 {"name": "device_id", "description": "Optional switch ID", "required": False},
@@ -202,6 +246,12 @@ def _prompt_definitions() -> list[dict[str, Any]]:
 
 def _resource_definitions() -> list[dict[str, Any]]:
     return [
+        {
+            "uri": "usb-switch://config/policy",
+            "name": "Switch Config & Policy",
+            "description": "Read-only JSON snapshot of tool config, rate limits, cooldowns, concurrency policy, and live quota.",
+            "mimeType": "application/json",
+        },
         {
             "uri": "usb-switch://status/current",
             "name": "Current Switch Status",
@@ -254,6 +304,7 @@ class McpHttpServer:
         token_store: TokenStore | None = None,
         runtime_path: Path | str | None = None,
         docs_dir: Path | str | None = None,
+        tunnel_summary_getter: Callable[[], dict[str, Any]] | None = None,
         on_status_change: Callable[[dict[str, Any]], None] | None = None,
         log: Callable[..., None] = lambda *a: None,
     ) -> None:
@@ -264,6 +315,7 @@ class McpHttpServer:
         self.token_store = token_store
         self.runtime_path = Path(runtime_path) if runtime_path is not None else None
         self.docs_dir = Path(docs_dir) if docs_dir is not None else None
+        self.tunnel_summary_getter = tunnel_summary_getter
         self.on_status_change = on_status_change
         self.log = log
 
@@ -467,6 +519,68 @@ class McpHttpServer:
             "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
         }
 
+    def _policy_payload(self, device_id: str | None = None) -> dict[str, Any]:
+        info = self.manager.get_policy_info(device_id=device_id)
+        if not info.get("ok"):
+            return info
+        snap = self.status_snapshot()
+        raw_tun: dict[str, Any] = {}
+        if self.tunnel_summary_getter is not None:
+            try:
+                raw_tun = self.tunnel_summary_getter() or {}
+            except Exception:
+                raw_tun = {}
+        auth_req = bool(self.auth_enabled and self.token_store is not None and bool(self.token_store.load()))
+        return {
+            "ok": True,
+            "app": APP_ID,
+            "version": VERSION,
+            "active_device_id": info["active_device_id"],
+            "mcp": {
+                "host": snap["host"],
+                "port": snap["port"],
+                "running": bool(snap["running"]),
+                "auth_required": auth_req,
+                "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+            },
+            "tunnels": {
+                "total": int(raw_tun.get("total", 0)),
+                "online": int(raw_tun.get("online", 0)),
+                "any_online": bool(raw_tun.get("any_online", False)),
+            },
+            "policy": {
+                "status_cache_ttl_s_default": DEFAULT_STATUS_CACHE_TTL_S,
+                "busy_reject_concurrent": True,
+                "busy_status_returns_cached": True,
+                "cycle_quota_cost": 2,
+                "cycle_wait_s_range": [0.0, 300.0],
+                "read_exempt_from_rate_limit": True,
+                "force_policy": {
+                    "supported": True,
+                    "bypasses": ["min_interval_s", "off_to_on_min_s", "max_ops_in_window", "status_cache_ttl_s", "IO_STUCK"],
+                    "never_bypasses": ["BUSY", "PORT_MISMATCH", "INVALID_ARGS"],
+                    "ai_agent_rule": (
+                        "Never automatically set force=true to retry after RATE_LIMITED, COOLDOWN_ACTIVE, "
+                        "or BUSY without explicit human user confirmation."
+                    ),
+                },
+                "error_codes": [
+                    "BUSY",
+                    "COOLDOWN_ACTIVE",
+                    "RATE_LIMITED",
+                    "IO_TIMEOUT",
+                    "IO_STUCK",
+                    "PORT_BUSY",
+                    "PORT_MISMATCH",
+                    "NO_RESPONSE",
+                    "DEVICE_NOT_FOUND",
+                    "INVALID_ARGS",
+                    "INTERRUPTED",
+                ],
+            },
+            "devices": info["devices"],
+        }
+
     def _handle_tool_call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = arguments if isinstance(arguments, dict) else {}
         caller = str(args.get("caller") or "").strip()
@@ -474,7 +588,9 @@ class McpHttpServer:
         device_id = args.get("device_id")
         port = args.get("port")
 
-        if name == "switch_list_devices":
+        if name == "switch_get_policy":
+            payload = self._policy_payload(device_id=device_id)
+        elif name == "switch_list_devices":
             payload = self.manager.list_devices()
         elif name == "switch_status":
             payload = self.manager.execute(
@@ -482,6 +598,7 @@ class McpHttpServer:
                 device_id=device_id,
                 port=port,
                 refresh=bool(args.get("refresh", True)),
+                force=bool(args.get("force", False)),
                 source=source,
             )
         elif name == "switch_on":
@@ -588,7 +705,10 @@ class McpHttpServer:
 
         if method == "resources/read":
             uri = str(params.get("uri") or "")
-            if uri == "usb-switch://status/current":
+            if uri == "usb-switch://config/policy":
+                text = json.dumps(self._policy_payload(), ensure_ascii=False, indent=2)
+                mime = "application/json"
+            elif uri == "usb-switch://status/current":
                 text = json.dumps(self.manager.list_devices(), ensure_ascii=False, indent=2)
                 mime = "application/json"
             elif uri == "usb-switch://docs/setup-zh":
@@ -624,8 +744,10 @@ class McpHttpServer:
             action = str(pargs.get("action") or "status")
             dev_id = str(pargs.get("device_id") or "")
             text = (
-                f"Use switch_list_devices and switch_status to inspect the target USB switch"
-                f"{f' ({dev_id})' if dev_id else ''}, then perform action '{action}' safely."
+                f"First call switch_get_policy to inspect config, rate limits, cooldowns, and live quota"
+                f"{f' for switch ({dev_id})' if dev_id else ''}. Then use switch_status and perform action "
+                f"'{action}' safely. Never automatically set force=true after RATE_LIMITED, COOLDOWN_ACTIVE, "
+                f"or BUSY without explicit human user confirmation."
             )
             return 200, {
                 "jsonrpc": "2.0",

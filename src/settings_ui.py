@@ -15,7 +15,15 @@ from template.appconfig import VERSION
 from template.i18n import current_lang, t
 
 from drivers import list_drivers
-from switch_manager import DEFAULT_DEVICE_GUARD, DEFAULT_MCP_PORT, DEFAULT_REMOTE_PORT, DEFAULT_SERIAL_OPTIONS
+from switch_manager import (
+    DEFAULT_DEVICE_GUARD,
+    DEFAULT_MCP_PORT,
+    DEFAULT_REMOTE_PORT,
+    DEFAULT_SERIAL_OPTIONS,
+    DEFAULT_STATUS_CACHE_TTL_S,
+    build_reset_defaults_config,
+    build_reset_device_params,
+)
 
 _INLINE_MD_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`)")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
@@ -335,6 +343,10 @@ class SettingsWindow:
         except tk.TclError:
             pass
 
+    def set_status(self, msg: str) -> None:
+        """供主应用在 UI 线程同步回显后台状态（例如检查更新进度与结论）。"""
+        self._set_status(msg)
+
     def _post_ui(self, fn: Callable[[], None]) -> None:
         """从后台线程安全封送回调至唯一 Tk UI 线程，执行前核验窗口仍存活。"""
         def _safe() -> None:
@@ -394,6 +406,7 @@ class SettingsWindow:
         self.dev_min_interval_var = tk.StringVar()
         self.dev_off_to_on_var = tk.StringVar()
         self.dev_max_ops_var = tk.StringVar()
+        self.dev_cache_ttl_var = tk.StringVar()
 
         driver_choices = [d.driver_type for d in list_drivers(include_test=False)] or ["serial_ch340_4b"]
         fields = [
@@ -406,17 +419,19 @@ class SettingsWindow:
             (t("lbl_min_interval"), ttk.Entry(form, textvariable=self.dev_min_interval_var)),
             (t("lbl_off_to_on"), ttk.Entry(form, textvariable=self.dev_off_to_on_var)),
             (t("lbl_max_ops"), ttk.Entry(form, textvariable=self.dev_max_ops_var)),
+            (t("lbl_status_cache_ttl"), ttk.Entry(form, textvariable=self.dev_cache_ttl_var)),
         ]
         self.dev_port_combo = fields[3][1]
         for row_idx, (label, widget) in enumerate(fields):
-            ttk.Label(form, text=label).grid(row=row_idx, column=0, sticky="w", pady=4, padx=(0, 8))
-            widget.grid(row=row_idx, column=1, sticky="ew", pady=4)
+            ttk.Label(form, text=label).grid(row=row_idx, column=0, sticky="w", pady=3, padx=(0, 8))
+            widget.grid(row=row_idx, column=1, sticky="ew", pady=3)
 
         actions = ttk.Frame(form)
-        actions.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(12, 0))
+        actions.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(10, 0))
         ttk.Button(actions, text=t("btn_save_device"), command=self._save_device).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text=t("btn_set_active"), command=self._set_active_device).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text=t("btn_test_device"), command=self._test_device).pack(side="left")
+        ttk.Button(actions, text=t("btn_test_device"), command=self._test_device).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text=t("btn_restore_device_defaults"), command=self._restore_device_defaults).pack(side="left")
 
     def _display_switch_name(self, dev: dict[str, Any]) -> str:
         raw = str(dev.get("name") or "").strip()
@@ -456,7 +471,8 @@ class SettingsWindow:
         self.dev_io_timeout_var.set(str(opts.get("io_timeout_s", 5.0)))
         self.dev_min_interval_var.set(str(guard.get("min_interval_s", 5.0)))
         self.dev_off_to_on_var.set(str(guard.get("off_to_on_min_s", 10.0)))
-        self.dev_max_ops_var.set(str(guard.get("max_ops_in_window", 5)))
+        self.dev_max_ops_var.set(str(guard.get("max_ops_in_window", 20)))
+        self.dev_cache_ttl_var.set(str(guard.get("status_cache_ttl_s", DEFAULT_STATUS_CACHE_TTL_S)))
 
     def _on_dev_select(self, _evt: Any = None) -> None:
         sel = self.dev_listbox.curselection()
@@ -493,7 +509,8 @@ class SettingsWindow:
             io_timeout = max(0.5, float(self.dev_io_timeout_var.get().strip() or 5.0))
             min_interval = max(0.0, float(self.dev_min_interval_var.get().strip() or 5.0))
             off_to_on = max(0.0, float(self.dev_off_to_on_var.get().strip() or 10.0))
-            max_ops = max(0, int(self.dev_max_ops_var.get().strip() or 5))
+            max_ops = max(0, int(self.dev_max_ops_var.get().strip() or 20))
+            cache_ttl = max(0.0, min(60.0, float(self.dev_cache_ttl_var.get().strip() or DEFAULT_STATUS_CACHE_TTL_S)))
         except ValueError as exc:
             messagebox.showerror(t("settings_title"), str(exc), parent=self.win)
             return
@@ -519,6 +536,7 @@ class SettingsWindow:
                 "off_to_on_min_s": off_to_on,
                 "window_s": 600.0,
                 "max_ops_in_window": max_ops,
+                "status_cache_ttl_s": cache_ttl,
             },
         }
         if self.cfg.get("active_device_id") == old_id:
@@ -526,6 +544,16 @@ class SettingsWindow:
         self.on_config_saved(self.cfg)
         self._refresh_devices_list()
         self._set_status(t("msg_saved"))
+
+    def _restore_device_defaults(self) -> None:
+        """局部恢复当前选中开关的串口与保护参数为推荐默认值，保留 id/name/driver/port。"""
+        devices = self.cfg.get("devices") or []
+        if not (0 <= self.selected_dev_idx < len(devices)):
+            return
+        devices[self.selected_dev_idx] = build_reset_device_params(devices[self.selected_dev_idx])
+        self.on_config_saved(self.cfg)
+        self._refresh_devices_list()
+        self._set_status(t("msg_device_defaults_restored"))
 
     def _delete_device(self) -> None:
         devices = self.cfg.get("devices") or []
@@ -675,7 +703,7 @@ class SettingsWindow:
                 for target in targets_copy:
                     if target_key(target) not in prev_online_keys:
                         continue
-                    self.tunnel_manager.disconnect_target(target, stop_adopted=True)
+                    self.tunnel_manager.disconnect_target(target, stop_adopted=True, local_port=old_port)
                     rok, rdetail = self.tunnel_manager.connect_target(target)
                     if not rok:
                         failed.append(f"{target.get('name') or target.get('host')}: {rdetail}")
@@ -964,6 +992,16 @@ class SettingsWindow:
         ttk.Button(btns, text=t("btn_download_update"), command=self.on_download_update).pack(side="left", padx=(0, 8))
         ttk.Button(btns, text=t("btn_open_logs"), command=self.on_open_logs).pack(side="left")
 
+        ttk.Separator(root, orient="horizontal").grid(row=7, column=0, columnspan=2, sticky="ew", pady=14)
+
+        reset_row = ttk.Frame(root)
+        reset_row.grid(row=8, column=0, columnspan=2, sticky="w")
+        ttk.Button(
+            reset_row,
+            text=t("btn_reset_all_defaults"),
+            command=self._on_reset_all_clicked,
+        ).pack(side="left")
+
     def _refresh_general_view(self) -> None:
         self.lang_var.set(current_lang())
         try:
@@ -990,6 +1028,129 @@ class SettingsWindow:
         self.cfg["quit_stop_tunnels"] = bool(self.quit_stop_tunnels_var.get())
         self.on_config_saved(self.cfg)
         self._set_status(t("msg_saved"))
+
+    def _on_reset_all_clicked(self) -> None:
+        """全局一键恢复默认设置确认框（默认焦点在取消，复选框默认不清空 VM 隧道）。"""
+        if self.manager.any_busy():
+            self._set_status(t("msg_reset_blocked_busy"))
+            return
+
+        dlg = tk.Toplevel(self.win)
+        dlg.title(t("reset_title"))
+        dlg.transient(self.win)
+        dlg.resizable(False, False)
+        if self.on_apply_icon is not None:
+            try:
+                self.on_apply_icon(dlg)
+            except Exception:
+                pass
+
+        choice = {"go": False, "clear_tunnels": False}
+        body = ttk.Frame(dlg, padding=(18, 14, 18, 8))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=t("reset_body"), justify="left", wraplength=440).pack(anchor="w")
+
+        clear_var = tk.BooleanVar(master=dlg, value=False)
+        ttk.Checkbutton(body, text=t("reset_checkbox_clear_tunnels"), variable=clear_var).pack(
+            anchor="w", pady=(10, 4)
+        )
+
+        btns = ttk.Frame(dlg, padding=(18, 6, 18, 14))
+        btns.pack(fill="x")
+
+        def _confirm() -> None:
+            choice["go"] = True
+            choice["clear_tunnels"] = bool(clear_var.get())
+            dlg.destroy()
+
+        def _cancel() -> None:
+            dlg.destroy()
+
+        cancel_btn = ttk.Button(btns, text=t("reset_cancel"), command=_cancel, width=10)
+        confirm_btn = ttk.Button(btns, text=t("reset_confirm"), command=_confirm, width=12)
+        cancel_btn.pack(side="right", padx=(8, 0))
+        confirm_btn.pack(side="right")
+        cancel_btn.focus_set()
+
+        dlg.protocol("WM_DELETE_WINDOW", _cancel)
+        dlg.bind("<Escape>", lambda _e: _cancel())
+        dlg.update_idletasks()
+        sx = self.win.winfo_rootx() + max(20, (self.win.winfo_width() - dlg.winfo_width()) // 2)
+        sy = self.win.winfo_rooty() + max(20, (self.win.winfo_height() - dlg.winfo_height()) // 3)
+        dlg.geometry(f"+{sx}+{sy}")
+        dlg.grab_set()
+        dlg.wait_window()
+
+        if choice["go"]:
+            self._apply_reset_all_defaults(clear_tunnels=choice["clear_tunnels"])
+
+    def _apply_reset_all_defaults(self, *, clear_tunnels: bool = False) -> tuple[bool, str]:
+        """执行全局恢复默认设置（拆离确认框，供 UI 与无头单测共用；严禁清空 switch_state.json）。"""
+        if self.manager.any_busy():
+            msg = t("msg_reset_blocked_busy")
+            self._set_status(msg)
+            return False, msg
+
+        cur_cfg = self.manager.get_config()
+        old_targets = copy.deepcopy(cur_cfg.get("targets") or [])
+        mcp_snap = self.mcp_server.status_snapshot()
+        old_port = int(mcp_snap.get("port") or DEFAULT_MCP_PORT)
+        old_running = bool(mcp_snap.get("running"))
+        old_auth = bool(mcp_snap.get("auth_enabled"))
+        prev_online_keys = {
+            item["key"] for item in (self.tunnel_manager.summary().get("items") or []) if item.get("connected")
+        }
+
+        new_cfg = build_reset_defaults_config(cur_cfg, clear_tunnels=clear_tunnels)
+
+        mcp_ok = True
+        mcp_msg = ""
+        if (not old_running) or (old_port != DEFAULT_MCP_PORT) or old_auth:
+            mcp_ok, mcp_msg = self.mcp_server.restart(port=DEFAULT_MCP_PORT, auth_enabled=False)
+
+        self.cfg = new_cfg
+        self.on_config_saved(self.cfg)
+
+        self.selected_dev_idx = 0
+        self.selected_target_idx = 0
+        self._refresh_devices_list()
+        self._refresh_mcp_view()
+        self._refresh_targets_list()
+        self._refresh_general_view()
+
+        status_msg = t("msg_reset_done") if mcp_ok else t("msg_reset_done_mcp_err", detail=mcp_msg)
+        self._set_status(status_msg)
+
+        if clear_tunnels and old_targets:
+
+            def _disconnect_tunnels() -> None:
+                if hasattr(self.tunnel_manager, "disconnect_targets"):
+                    self.tunnel_manager.disconnect_targets(old_targets, stop_adopted=True, local_port=old_port)
+                else:
+                    self.tunnel_manager.disconnect_all(stop_adopted=True)
+                self._post_ui(self._refresh_targets_list)
+
+            threading.Thread(target=_disconnect_tunnels, name="settings-reset-disconnect-tunnels", daemon=True).start()
+        elif (not clear_tunnels) and mcp_ok and (old_port != DEFAULT_MCP_PORT) and prev_online_keys:
+            targets_copy = copy.deepcopy(self.cfg.get("targets") or [])
+
+            def _reconnect_tunnels() -> None:
+                from tunnel_manager import target_key
+
+                failed: list[str] = []
+                for target in targets_copy:
+                    if target_key(target) not in prev_online_keys:
+                        continue
+                    self.tunnel_manager.disconnect_target(target, stop_adopted=True, local_port=old_port)
+                    rok, rdetail = self.tunnel_manager.connect_target(target)
+                    if not rok:
+                        failed.append(f"{target.get('name') or target.get('host')}: {rdetail}")
+                note = status_msg if not failed else f"{status_msg} | tunnel reconnect: {'; '.join(failed)}"
+                self._post_ui(lambda: (self._refresh_targets_list(), self._set_status(note)))
+
+            threading.Thread(target=_reconnect_tunnels, name="settings-reset-reconnect-tunnels", daemon=True).start()
+
+        return mcp_ok, status_msg
 
     # ---------------- 自检钩子 ----------------
 

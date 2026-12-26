@@ -16,12 +16,14 @@ from drivers.serial_ch340 import DEFAULT_BAUD, DEFAULT_IO_TIMEOUT_S, DEFAULT_REA
 
 DEFAULT_MCP_PORT = 23380
 DEFAULT_REMOTE_PORT = 22380
+DEFAULT_STATUS_CACHE_TTL_S = 2.0
 
 DEFAULT_DEVICE_GUARD: dict[str, Any] = {
     "min_interval_s": 5.0,
     "off_to_on_min_s": 10.0,
     "window_s": 600.0,
-    "max_ops_in_window": 5,
+    "max_ops_in_window": 20,
+    "status_cache_ttl_s": DEFAULT_STATUS_CACHE_TTL_S,
 }
 
 DEFAULT_SERIAL_OPTIONS: dict[str, Any] = {
@@ -95,13 +97,70 @@ def _normalize_device(raw: dict[str, Any], index: int) -> dict[str, Any]:
     guard["min_interval_s"] = max(0.0, float(guard.get("min_interval_s", 5.0)))
     guard["off_to_on_min_s"] = max(0.0, float(guard.get("off_to_on_min_s", 10.0)))
     guard["window_s"] = max(1.0, float(guard.get("window_s", 600.0)))
-    guard["max_ops_in_window"] = max(0, int(guard.get("max_ops_in_window", 5)))
+    guard["max_ops_in_window"] = max(0, int(guard.get("max_ops_in_window", 20)))
+    try:
+        ttl_raw = float(guard.get("status_cache_ttl_s", DEFAULT_STATUS_CACHE_TTL_S))
+    except (TypeError, ValueError):
+        ttl_raw = DEFAULT_STATUS_CACHE_TTL_S
+    guard["status_cache_ttl_s"] = max(0.0, min(60.0, ttl_raw))
     return {
         "id": dev_id,
         "name": name,
         "driver": driver,
         "options": opts,
         "guard": guard,
+    }
+
+
+def build_reset_device_params(dev: dict[str, Any]) -> dict[str, Any]:
+    """重置单个开关的串口与安全保护参数为推荐默认值，保留 id/name/driver/port。"""
+    src = copy.deepcopy(dev) if isinstance(dev, dict) else {}
+    dev_id = str(src.get("id") or "default").strip() or "default"
+    raw_name = str(src.get("name") or "").strip()
+    if dev_id == "default" and raw_name in _DEFAULT_PLACEHOLDER_NAMES:
+        name = ""
+    else:
+        name = raw_name or dev_id
+    driver = str(src.get("driver") or "serial_ch340_4b").strip() or "serial_ch340_4b"
+    old_opts = src.get("options") if isinstance(src.get("options"), dict) else {}
+    if driver == "serial_ch340_4b":
+        opts = dict(DEFAULT_SERIAL_OPTIONS)
+        opts["port"] = str(old_opts.get("port") or "").strip()
+    else:
+        opts = copy.deepcopy(old_opts)
+    return {
+        "id": dev_id,
+        "name": name,
+        "driver": driver,
+        "options": opts,
+        "guard": dict(DEFAULT_DEVICE_GUARD),
+    }
+
+
+def build_reset_defaults_config(current_cfg: dict[str, Any], *, clear_tunnels: bool = False) -> dict[str, Any]:
+    """生成全局一键恢复默认配置：重置所有开关参数/MCP/常规项，保留开关列表与串口、语言及可选隧道。"""
+    cur, _ = normalize_config(current_cfg)
+    reset_devices = [build_reset_device_params(d) for d in (cur.get("devices") or [])]
+    if not reset_devices:
+        reset_devices = copy.deepcopy(DEFAULT_CONFIG["devices"])
+    active_id = str(cur.get("active_device_id") or reset_devices[0]["id"]).strip()
+    if not any(d["id"] == active_id for d in reset_devices):
+        active_id = reset_devices[0]["id"]
+    return {
+        "schema_version": 2,
+        "language": cur.get("language", "auto"),
+        "active_device_id": active_id,
+        "start_tunnels_on_launch": False,
+        "quit_stop_tunnels": False,
+        "tunnel_probe_interval_sec": 60,
+        "mcp": {
+            "enabled": True,
+            "host": "127.0.0.1",
+            "port": DEFAULT_MCP_PORT,
+            "auth_enabled": False,
+        },
+        "devices": reset_devices,
+        "targets": [] if clear_tunnels else copy.deepcopy(cur.get("targets") or []),
     }
 
 
@@ -253,6 +312,7 @@ class SwitchManager:
 
         self._state_lock = threading.RLock()
         self._op_locks: dict[str, threading.Lock] = {}
+        self._lock_owners: dict[str, str] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._stop_event = threading.Event()
         self._device_states: dict[str, dict[str, Any]] = {}
@@ -291,11 +351,15 @@ class SwitchManager:
         return {
             "status": "unknown",
             "busy": False,
+            "busy_action": "",
+            "busy_source": "",
             "busy_detail": "",
+            "busy_eta_ts": 0.0,
             "last_cmd": "",
             "last_rx": "",
             "last_source": "",
             "last_ts": 0.0,
+            "last_ok_ts": 0.0,
             "last_op_ts": 0.0,
             "last_off_ts": 0.0,
             "history_ts": [],
@@ -429,16 +493,58 @@ class SwitchManager:
                 return dev
         return self._config["devices"][0] if self._config["devices"] else None
 
-    def _cooldown_remaining_locked(self, dev: dict[str, Any], st: dict[str, Any], now: float) -> float:
+    def any_busy(self) -> bool:
+        """当前是否存在任意开关正在执行阻塞操作。"""
+        with self._state_lock:
+            return any(bool(st.get("busy")) for st in self._device_states.values())
+
+    def _min_interval_remaining_locked(self, dev: dict[str, Any], st: dict[str, Any], now: float) -> float:
         guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
-        rem = 0.0
         last_op = float(st.get("last_op_ts") or 0.0)
         if last_op > 0.0 and guard["min_interval_s"] > 0.0:
-            rem = max(rem, guard["min_interval_s"] - (now - last_op))
+            return round(max(0.0, guard["min_interval_s"] - (now - last_op)), 2)
+        return 0.0
+
+    def _off_to_on_remaining_locked(self, dev: dict[str, Any], st: dict[str, Any], now: float) -> float:
+        guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
         last_off = float(st.get("last_off_ts") or 0.0)
-        if st.get("status") == "off" and last_off > 0.0 and guard["off_to_on_min_s"] > 0.0:
-            rem = max(rem, guard["off_to_on_min_s"] - (now - last_off))
-        return round(max(0.0, rem), 2)
+        if last_off > 0.0 and guard["off_to_on_min_s"] > 0.0:
+            return round(max(0.0, guard["off_to_on_min_s"] - (now - last_off)), 2)
+        return 0.0
+
+    def _cooldown_remaining_locked(self, dev: dict[str, Any], st: dict[str, Any], now: float) -> float:
+        return round(
+            max(
+                self._min_interval_remaining_locked(dev, st, now),
+                self._off_to_on_remaining_locked(dev, st, now),
+            ),
+            2,
+        )
+
+    @staticmethod
+    def _next_slot_in_s(guard: dict[str, Any], history: list[float], needed_ops: int, now: float) -> float:
+        max_ops = int(guard.get("max_ops_in_window", 0))
+        window_s = float(guard.get("window_s", 600.0))
+        if max_ops <= 0 or needed_ops <= 0 or len(history) + needed_ops <= max_ops:
+            return 0.0
+        excess = (len(history) + needed_ops) - max_ops
+        ordered = sorted(history)
+        if excess <= len(ordered):
+            return round(max(0.0, (ordered[excess - 1] + window_s) - now), 2)
+        return round(max(0.0, window_s), 2)
+
+    def _busy_info_locked(self, resource_key: str, fallback_dev_id: str, now: float) -> dict[str, Any]:
+        owner_id = self._lock_owners.get(resource_key) or fallback_dev_id
+        st = self._device_states.get(owner_id) or self._device_states.get(fallback_dev_id) or {}
+        eta_ts = float(st.get("busy_eta_ts") or 0.0)
+        rem = round(max(0.0, eta_ts - now), 2) if eta_ts > 0.0 else 0.0
+        return {
+            "owner_device_id": owner_id,
+            "busy_action": str(st.get("busy_action") or ""),
+            "busy_source": str(st.get("busy_source") or ""),
+            "busy_detail": str(st.get("busy_detail") or ""),
+            "estimated_remaining_s": rem,
+        }
 
     def _device_snapshot_locked(self, dev: dict[str, Any], now: float) -> dict[str, Any]:
         st = self._device_states.setdefault(dev["id"], self._default_runtime_entry())
@@ -449,6 +555,8 @@ class SwitchManager:
             endpoint = str((dev.get("options") or {}).get("port") or "--")
         guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
         history = [ts for ts in (st.get("history_ts") or []) if (now - ts) < guard["window_s"]]
+        eta_ts = float(st.get("busy_eta_ts") or 0.0)
+        est_rem = round(max(0.0, eta_ts - now), 2) if st.get("busy") and eta_ts > 0.0 else 0.0
         return {
             "device_id": dev["id"],
             "name": dev["name"],
@@ -459,11 +567,15 @@ class SwitchManager:
             "status": "busy" if st.get("busy") else st.get("status", "unknown"),
             "raw_status": st.get("status", "unknown"),
             "busy": bool(st.get("busy")),
+            "busy_action": str(st.get("busy_action") or ""),
+            "busy_source": str(st.get("busy_source") or ""),
             "busy_detail": st.get("busy_detail", ""),
+            "estimated_remaining_s": est_rem,
             "last_cmd": st.get("last_cmd", ""),
             "last_rx": st.get("last_rx", ""),
             "last_source": st.get("last_source", ""),
             "last_ts": st.get("last_ts", 0.0),
+            "last_ok_ts": st.get("last_ok_ts", 0.0),
             "cooldown_remaining_s": self._cooldown_remaining_locked(dev, st, now),
             "ops_in_window": len(history),
             "max_ops_in_window": guard["max_ops_in_window"],
@@ -491,6 +603,84 @@ class SwitchManager:
                 "ok": True,
                 "active_device_id": self._config.get("active_device_id", ""),
                 "devices": devices,
+            }
+
+    def get_policy_info(self, device_id: str | None = None) -> dict[str, Any]:
+        """只读返回各开关的静态配置、护栏规则与实时配额/冷却状态（不含任何敏感字段）。"""
+        now = self._now_fn()
+        req_id = (device_id or "").strip()
+        with self._state_lock:
+            target_devs = list(self._config["devices"])
+            if req_id:
+                matched = [d for d in target_devs if d["id"] == req_id]
+                if not matched:
+                    return {
+                        "ok": False,
+                        "error_code": "DEVICE_NOT_FOUND",
+                        "error": f"未找到开关 ID: {req_id}",
+                        "devices": [d["id"] for d in target_devs],
+                    }
+                target_devs = matched
+
+            active_id = str(self._config.get("active_device_id") or "")
+            items: list[dict[str, Any]] = []
+            for dev in target_devs:
+                st = self._device_states.setdefault(dev["id"], self._default_runtime_entry())
+                guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
+                history = [ts for ts in (st.get("history_ts") or []) if (now - ts) < guard["window_s"]]
+                max_ops = int(guard.get("max_ops_in_window", 0))
+                used = len(history)
+                remaining = max(0, max_ops - used) if max_ops > 0 else -1
+                next_slot_1 = self._next_slot_in_s(guard, history, 1, now)
+                eta_ts = float(st.get("busy_eta_ts") or 0.0)
+                est_rem = round(max(0.0, eta_ts - now), 2) if st.get("busy") and eta_ts > 0.0 else 0.0
+                last_ok = float(st.get("last_ok_ts") or 0.0)
+                cache_age = round(max(0.0, now - last_ok), 2) if last_ok > 0.0 else None
+                stuck_pid = st.get("stuck_pid")
+                is_stuck = bool(stuck_pid) and bool(self._pid_alive_fn(int(stuck_pid), st.get("stuck_created_at")))
+                min_rem = self._min_interval_remaining_locked(dev, st, now)
+                off_rem = self._off_to_on_remaining_locked(dev, st, now)
+                cd_rem = round(max(min_rem, off_rem), 2)
+                can_cycle = (not bool(st.get("busy"))) and (not is_stuck) and (max_ops == 0 or remaining >= 2)
+                try:
+                    drv = self._driver_resolver(dev["driver"])
+                    endpoint = drv.endpoint_label(dev.get("options") or {})
+                except Exception:
+                    endpoint = str((dev.get("options") or {}).get("port") or "--")
+
+                items.append(
+                    {
+                        "device_id": dev["id"],
+                        "name": dev["name"],
+                        "driver": dev["driver"],
+                        "endpoint": endpoint,
+                        "is_active": dev["id"] == active_id,
+                        "options": copy.deepcopy(dev.get("options") or {}),
+                        "guard": copy.deepcopy(guard),
+                        "live": {
+                            "status": "busy" if st.get("busy") else st.get("status", "unknown"),
+                            "raw_status": st.get("status", "unknown"),
+                            "busy": bool(st.get("busy")),
+                            "busy_action": str(st.get("busy_action") or ""),
+                            "busy_detail": str(st.get("busy_detail") or ""),
+                            "estimated_remaining_s": est_rem,
+                            "stuck": is_stuck,
+                            "stuck_pid": int(stuck_pid) if is_stuck and stuck_pid else None,
+                            "cache_age_s": cache_age,
+                            "ops_used_in_window": used,
+                            "ops_remaining_in_window": remaining,
+                            "next_slot_in_s": next_slot_1,
+                            "can_cycle_now": can_cycle,
+                            "cooldown_remaining_s": cd_rem,
+                            "min_interval_remaining_s": min_rem,
+                            "off_to_on_remaining_s": off_rem,
+                        },
+                    }
+                )
+            return {
+                "ok": True,
+                "active_device_id": active_id,
+                "devices": items,
             }
 
     # ---------------- 设备路由与主动探测 ----------------
@@ -567,7 +757,7 @@ class SwitchManager:
             return []
 
     def probe_serial_ports(self, *, source: str = "gui") -> dict[str, Any]:
-        """用户手动触发主动探测：依次向候选 CH340 端口发查询帧，找到首个有效开关并绑定。"""
+        """用户手动触发主动探测：依次非阻塞抢锁向候选 CH340 端口发查询帧，找到首个有效开关并绑定。"""
         drv = self._driver_resolver("serial_ch340_4b")
         ports = drv.list_candidates()
         if not ports:
@@ -581,23 +771,58 @@ class SwitchManager:
             self._emit_change()
             return {"ok": False, "error_code": "NO_CANDIDATE_PORT", "error": "未发现 CH340 串口设备", "ports": []}
 
+        with self._state_lock:
+            active_dev = self._find_device_locked()
+            active_id = active_dev["id"] if active_dev is not None else ""
+            if active_id:
+                st = self._device_states.setdefault(active_id, self._default_runtime_entry())
+                st["busy"] = True
+                st["busy_action"] = "probe"
+                st["busy_source"] = source
+                st["busy_detail"] = "probe…"
+                st["busy_eta_ts"] = self._now_fn() + min(3.0 * len(ports), 10.0)
+        self._emit_change(active_id or None)
+
         busy_ports: list[str] = []
         found: list[tuple[str, DriverResult]] = []
-        for port in ports:
-            opts = dict(DEFAULT_SERIAL_OPTIONS)
-            opts["port"] = port
-            opts["io_timeout_s"] = 3.0
-            lock = self._get_op_lock(drv.resource_key(opts))
-            with lock:
-                res = drv.probe(opts)
-            if res.ok and res.state in ("on", "off"):
-                found.append((port, res))
-                break
-            if res.error_code == "PORT_BUSY":
-                busy_ports.append(port)
+        try:
+            for port in ports:
+                opts = dict(DEFAULT_SERIAL_OPTIONS)
+                opts["port"] = port
+                opts["io_timeout_s"] = 3.0
+                rkey = drv.resource_key(opts)
+                lock = self._get_op_lock(rkey)
+                if not lock.acquire(blocking=False):
+                    busy_ports.append(port)
+                    continue
+                try:
+                    with self._state_lock:
+                        if active_id:
+                            self._lock_owners[rkey] = active_id
+                    res = drv.probe(opts)
+                finally:
+                    with self._state_lock:
+                        if self._lock_owners.get(rkey) == active_id:
+                            self._lock_owners.pop(rkey, None)
+                    lock.release()
+                if res.ok and res.state in ("on", "off"):
+                    found.append((port, res))
+                    break
+                if res.error_code == "PORT_BUSY":
+                    busy_ports.append(port)
+        finally:
+            with self._state_lock:
+                if active_id and active_id in self._device_states:
+                    st = self._device_states[active_id]
+                    st["busy"] = False
+                    st["busy_action"] = ""
+                    st["busy_source"] = ""
+                    st["busy_detail"] = ""
+                    st["busy_eta_ts"] = 0.0
 
         if found:
             port, res = found[0]
+            now = self._now_fn()
             self.set_active_serial_port(port, persist=True)
             with self._state_lock:
                 dev = self._find_device_locked()
@@ -607,7 +832,8 @@ class SwitchManager:
                     st["last_cmd"] = res.raw_tx
                     st["last_rx"] = res.raw_rx
                     st["last_source"] = source
-                    st["last_ts"] = self._now_fn()
+                    st["last_ts"] = now
+                    st["last_ok_ts"] = now
                     st["error_code"] = ""
                     st["error_message"] = ""
             self._persist_state()
@@ -615,7 +841,7 @@ class SwitchManager:
             return {"ok": True, "port": port, "state": res.state, "raw_tx": res.raw_tx, "raw_rx": res.raw_rx}
 
         if busy_ports:
-            msg = f"端口 {', '.join(busy_ports)} 被其他程序占用，请先释放后再试"
+            msg = f"端口 {', '.join(busy_ports)} 正在被占用，请稍后重试"
             code = "PORT_BUSY"
         else:
             msg = f"探测完成（{', '.join(ports)}），未检测到开关应答"
@@ -632,12 +858,22 @@ class SwitchManager:
 
     # ---------------- 核心执行链路 ----------------
 
-    def _sleep_interruptible(self, seconds: float, dev_id: str, reason: str) -> bool:
-        """分段等待并实时刷新界面倒计时；若收到进程停止信号则返回 False。"""
+    def _sleep_interruptible(
+        self,
+        seconds: float,
+        dev_id: str,
+        reason: str,
+        *,
+        action: str = "",
+        source: str = "",
+        eta_override: float = 0.0,
+    ) -> bool:
+        """分段等待并实时刷新界面倒计时与预计结束时间；若收到进程停止信号则返回 False。"""
         remaining = max(0.0, float(seconds))
         if remaining <= 0.0:
             return True
         deadline = self._now_fn() + remaining
+        eta_val = eta_override if eta_override > deadline else deadline
         while True:
             if self._stop_event.is_set():
                 return False
@@ -649,6 +885,11 @@ class SwitchManager:
                 st = self._device_states.get(dev_id)
                 if st is not None:
                     st["busy"] = True
+                    if action:
+                        st["busy_action"] = action
+                    if source:
+                        st["busy_source"] = source
+                    st["busy_eta_ts"] = eta_val
                     st["busy_detail"] = f"{reason} ({left:.1f}s)"
             self._emit_change(dev_id)
             step = min(0.5, left)
@@ -706,14 +947,19 @@ class SwitchManager:
         *,
         source: str,
         is_mutating: bool,
+        keep_busy: bool = False,
     ) -> None:
         now = self._now_fn()
         guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
         endpoint = str((dev.get("options") or {}).get("port") or "")
         with self._state_lock:
             st = self._device_states[dev["id"]]
-            st["busy"] = False
-            st["busy_detail"] = ""
+            if not keep_busy:
+                st["busy"] = False
+                st["busy_action"] = ""
+                st["busy_source"] = ""
+                st["busy_detail"] = ""
+                st["busy_eta_ts"] = 0.0
             st["last_cmd"] = res.raw_tx
             st["last_rx"] = res.raw_rx
             st["last_source"] = source
@@ -725,6 +971,8 @@ class SwitchManager:
                 st["stuck_pid"] = None
                 st["stuck_created_at"] = None
                 st["stuck_port"] = ""
+                if res.state in ("on", "off"):
+                    st["last_ok_ts"] = now
                 if is_mutating:
                     hist = [ts for ts in (st.get("history_ts") or []) if (now - ts) < guard["window_s"]]
                     hist.append(now)
@@ -752,6 +1000,7 @@ class SwitchManager:
         refresh: bool = True,
         auto_wait: bool = True,
         force: bool = False,
+        bypass_cache: bool = False,
         wait_s: float = 12.0,
         source: str = "gui",
     ) -> dict[str, Any]:
@@ -762,24 +1011,35 @@ class SwitchManager:
 
         dev, err = self.resolve_device(device_id=device_id, port=port)
         if err is not None or dev is None:
-            return err or {"ok": False, "error_code": "DEVICE_NOT_FOUND", "error": "设备未找到"}
+            return err or {"ok": False, "error_code": "DEVICE_NOT_FOUND", "error": "开关未找到"}
 
         dev_id = dev["id"]
         is_mutating = act in ("on", "off", "toggle", "cycle")
+        guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
+        ttl_s = max(0.0, float(guard.get("status_cache_ttl_s", DEFAULT_STATUS_CACHE_TTL_S)))
 
-        # 0. 快速只读缓存返回（status & refresh=False）
+        # 0a. 快速只读缓存返回（status & refresh=False）
         if act == "status" and not refresh:
             snap = self.get_snapshot(dev_id)
+            now = self._now_fn()
+            last_ok = float(snap.get("last_ok_ts") or 0.0)
+            age_s = round(max(0.0, now - last_ok), 2) if last_ok > 0.0 else None
             return {
                 "ok": True,
                 "action": "status",
                 "cached": True,
+                "cache_reason": "refresh_false",
+                "cache_age_s": age_s,
+                "cache_ttl_s": round(ttl_s, 2),
+                "busy": bool(snap.get("busy")),
                 "device_id": dev_id,
                 "endpoint": snap["endpoint"],
                 "state": snap["raw_status"],
                 "raw_tx": snap["last_cmd"],
                 "raw_rx": snap["last_rx"],
                 "cooldown_remaining_s": snap["cooldown_remaining_s"],
+                "source": source,
+                "handle_released": True,
             }
 
         try:
@@ -788,11 +1048,97 @@ class SwitchManager:
             return {"ok": False, "device_id": dev_id, "error_code": "UNSUPPORTED_DRIVER", "error": str(exc)}
 
         opts = dev.get("options") or {}
-        guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
-        op_lock = self._get_op_lock(drv.resource_key(opts))
+        resource_key = drv.resource_key(opts)
+        op_lock = self._get_op_lock(resource_key)
         endpoint = drv.endpoint_label(opts)
 
-        with op_lock:
+        # 0b. 外部只读刷新短时 TTL 缓存合并（GUI/托盘/启动及 force=True 穿透直刷；绝不缓存 unknown/error）
+        if act == "status" and not bypass_cache and not force and source not in ("gui", "tray", "startup") and ttl_s > 0.0:
+            now_check = self._now_fn()
+            with self._state_lock:
+                st = self._device_states.setdefault(dev_id, self._default_runtime_entry())
+                last_ok = float(st.get("last_ok_ts") or 0.0)
+                age = now_check - last_ok
+                if (
+                    not st.get("busy")
+                    and st.get("status") in ("on", "off")
+                    and not st.get("error_code")
+                    and last_ok > 0.0
+                    and 0.0 <= age < ttl_s
+                ):
+                    return {
+                        "ok": True,
+                        "action": "status",
+                        "cached": True,
+                        "cache_reason": "ttl",
+                        "cache_age_s": round(age, 2),
+                        "cache_ttl_s": round(ttl_s, 2),
+                        "busy": bool(st.get("busy")),
+                        "device_id": dev_id,
+                        "endpoint": endpoint,
+                        "state": st["status"],
+                        "raw_tx": st.get("last_cmd", ""),
+                        "raw_rx": st.get("last_rx", ""),
+                        "cooldown_remaining_s": self._cooldown_remaining_locked(dev, st, now_check),
+                        "source": source,
+                        "handle_released": True,
+                    }
+
+        # 1. 非阻塞抢占单物理资源操作锁（写操作遇忙直拒 BUSY 且 force=True 永不绕过；读操作默认返回安全缓存快照）
+        if not op_lock.acquire(blocking=False):
+            now_busy = self._now_fn()
+            with self._state_lock:
+                binfo = self._busy_info_locked(resource_key, dev_id, now_busy)
+                snap = self._device_snapshot_locked(dev, now_busy)
+            if act == "status" and not force:
+                last_ok = float(snap.get("last_ok_ts") or 0.0)
+                age_s = round(max(0.0, now_busy - last_ok), 2) if last_ok > 0.0 else None
+                return {
+                    "ok": True,
+                    "action": "status",
+                    "cached": True,
+                    "cache_reason": "busy",
+                    "cache_age_s": age_s,
+                    "cache_ttl_s": round(ttl_s, 2),
+                    "busy": True,
+                    "busy_action": binfo["busy_action"],
+                    "busy_source": binfo["busy_source"],
+                    "busy_detail": binfo["busy_detail"],
+                    "estimated_remaining_s": binfo["estimated_remaining_s"],
+                    "device_id": dev_id,
+                    "endpoint": endpoint,
+                    "state": snap["raw_status"],
+                    "raw_tx": snap["last_cmd"],
+                    "raw_rx": snap["last_rx"],
+                    "cooldown_remaining_s": snap["cooldown_remaining_s"],
+                    "source": source,
+                    "handle_released": True,
+                }
+            rem = binfo["estimated_remaining_s"]
+            retry_after = rem if rem > 0.0 else 1.0
+            detail_part = f"：{binfo['busy_detail']}" if binfo["busy_detail"] else ""
+            return {
+                "ok": False,
+                "action": act,
+                "device_id": dev_id,
+                "endpoint": endpoint,
+                "error_code": "BUSY",
+                "busy": True,
+                "busy_action": binfo["busy_action"],
+                "busy_source": binfo["busy_source"],
+                "busy_detail": binfo["busy_detail"],
+                "estimated_remaining_s": rem,
+                "retry_after_s": retry_after,
+                "error": (
+                    f"开关当前正忙（{binfo['busy_action'] or 'busy'}{detail_part}），"
+                    f"预计还需 {rem:.1f}s，请等待完成后重试"
+                ),
+            }
+
+        with self._state_lock:
+            self._lock_owners[resource_key] = dev_id
+
+        try:
             now = self._now_fn()
             with self._state_lock:
                 st = self._device_states.setdefault(dev_id, self._default_runtime_entry())
@@ -800,7 +1146,7 @@ class SwitchManager:
             if stuck_err is not None:
                 return stuck_err
 
-            # 1. 限频检查（cycle 提前预检 2 次配额，避免关闭后配额不足无法重开）
+            # 2. 限频检查（cycle 提前预检 2 次配额，避免关闭后配额不足无法重开）
             needed_ops = 2 if act == "cycle" else (1 if is_mutating else 0)
             if needed_ops > 0 and not force:
                 with self._state_lock:
@@ -808,6 +1154,7 @@ class SwitchManager:
                     history = [ts for ts in (st.get("history_ts") or []) if (now - ts) < guard["window_s"]]
                     st["history_ts"] = history
                 if guard["max_ops_in_window"] > 0 and len(history) + needed_ops > guard["max_ops_in_window"]:
+                    next_slot = self._next_slot_in_s(guard, history, needed_ops, now)
                     return {
                         "ok": False,
                         "action": act,
@@ -817,13 +1164,16 @@ class SwitchManager:
                         "required_ops": needed_ops,
                         "max_ops_in_window": guard["max_ops_in_window"],
                         "window_s": guard["window_s"],
+                        "next_slot_in_s": next_slot,
+                        "retry_after_s": next_slot,
                         "error": (
                             f"触发防高频保护：最近 {int(guard['window_s'])}s 内已执行 {len(history)} 次开关操作，"
-                            f"本次动作需 {needed_ops} 次配额（上限 {guard['max_ops_in_window']} 次）"
+                            f"本次动作需 {needed_ops} 次配额（上限 {guard['max_ops_in_window']} 次），"
+                            f"预计 {next_slot:.1f}s 后释放配额"
                         ),
                     }
 
-            # 2. 冷却检查与等待
+            # 3. 冷却检查与等待
             waited_s = 0.0
             if is_mutating and not force:
                 check_action = "off" if act == "cycle" else act
@@ -831,18 +1181,25 @@ class SwitchManager:
                     need_wait = self._compute_need_wait(dev, self._device_states[dev_id], check_action, now)
                 if need_wait > 0.0:
                     if not auto_wait:
+                        wait_round = round(need_wait, 2)
                         return {
                             "ok": False,
                             "action": act,
                             "device_id": dev_id,
                             "error_code": "COOLDOWN_ACTIVE",
-                            "wait_s": round(need_wait, 2),
+                            "wait_s": wait_round,
+                            "retry_after_s": wait_round,
                             "error": f"距上次操作冷却不足，还需等待 {need_wait:.1f}s",
                         }
-                    if not self._sleep_interruptible(need_wait, dev_id, t("busy_cooldown")):
-                        with self._state_lock:
-                            self._device_states[dev_id]["busy"] = False
-                            self._device_states[dev_id]["busy_detail"] = ""
+                    extra_cycle = (
+                        (float(wait_s) if force else max(float(wait_s), float(guard["off_to_on_min_s"])))
+                        if act == "cycle"
+                        else 0.0
+                    )
+                    eta_val = now + need_wait + extra_cycle
+                    if not self._sleep_interruptible(
+                        need_wait, dev_id, t("busy_cooldown"), action=act, source=source, eta_override=eta_val
+                    ):
                         return {"ok": False, "action": act, "device_id": dev_id, "error_code": "INTERRUPTED", "error": "应用正在退出"}
                     waited_s = round(need_wait, 2)
 
@@ -855,7 +1212,10 @@ class SwitchManager:
             with self._state_lock:
                 st = self._device_states[dev_id]
                 st["busy"] = True
+                st["busy_action"] = act
+                st["busy_source"] = source
                 st["busy_detail"] = f"{act}…"
+                st["busy_eta_ts"] = self._now_fn() + min(float(opts.get("io_timeout_s", DEFAULT_IO_TIMEOUT_S)), 5.0)
             self._emit_change(dev_id)
 
             if act == "status":
@@ -885,7 +1245,7 @@ class SwitchManager:
                     payload["stuck_pid"] = res.stuck_pid
                 return payload
 
-            return {
+            out = {
                 "ok": True,
                 "action": act,
                 "device_id": dev_id,
@@ -898,6 +1258,29 @@ class SwitchManager:
                 "source": source,
                 "handle_released": True,
             }
+            if act == "status":
+                out["cached"] = False
+                out["cache_reason"] = ""
+                out["cache_age_s"] = 0.0
+                out["cache_ttl_s"] = round(ttl_s, 2)
+                out["busy"] = False
+            return out
+        finally:
+            cleared = False
+            with self._state_lock:
+                if self._lock_owners.get(resource_key) == dev_id:
+                    self._lock_owners.pop(resource_key, None)
+                st = self._device_states.get(dev_id)
+                if st is not None and (st.get("busy") or st.get("busy_action") or st.get("busy_eta_ts")):
+                    st["busy"] = False
+                    st["busy_action"] = ""
+                    st["busy_source"] = ""
+                    st["busy_detail"] = ""
+                    st["busy_eta_ts"] = 0.0
+                    cleared = True
+            op_lock.release()
+            if cleared:
+                self._emit_change(dev_id)
 
     def _execute_cycle_locked(
         self,
@@ -914,15 +1297,19 @@ class SwitchManager:
         dev_id = dev["id"]
         endpoint = drv.endpoint_label(opts)
         effective_wait = float(wait_s) if force else max(float(wait_s), float(guard["off_to_on_min_s"]))
+        cycle_eta = self._now_fn() + effective_wait + 0.5
 
         with self._state_lock:
             st = self._device_states[dev_id]
             st["busy"] = True
+            st["busy_action"] = "cycle"
+            st["busy_source"] = source
             st["busy_detail"] = t("busy_closing")
+            st["busy_eta_ts"] = cycle_eta
         self._emit_change(dev_id)
 
         res_off = drv.set_power(opts, False)
-        self._record_driver_result(dev, "off", res_off, source=source, is_mutating=True)
+        self._record_driver_result(dev, "off", res_off, source=source, is_mutating=True, keep_busy=res_off.ok)
         if not res_off.ok:
             payload = {
                 "ok": False,
@@ -938,20 +1325,22 @@ class SwitchManager:
             return payload
 
         if effective_wait > 0.0:
-            if not self._sleep_interruptible(effective_wait, dev_id, t("busy_waiting")):
-                with self._state_lock:
-                    self._device_states[dev_id]["busy"] = False
-                    self._device_states[dev_id]["busy_detail"] = ""
+            if not self._sleep_interruptible(
+                effective_wait, dev_id, t("busy_waiting"), action="cycle", source=source
+            ):
                 return {"ok": False, "action": "cycle", "phase": "wait", "device_id": dev_id, "error_code": "INTERRUPTED", "error": "应用正在退出"}
 
         with self._state_lock:
             st = self._device_states[dev_id]
             st["busy"] = True
+            st["busy_action"] = "cycle"
+            st["busy_source"] = source
             st["busy_detail"] = t("busy_opening")
+            st["busy_eta_ts"] = self._now_fn() + 1.0
         self._emit_change(dev_id)
 
         res_on = drv.set_power(opts, True)
-        self._record_driver_result(dev, "on", res_on, source=source, is_mutating=True)
+        self._record_driver_result(dev, "on", res_on, source=source, is_mutating=True, keep_busy=False)
         if not res_on.ok:
             payload = {
                 "ok": False,

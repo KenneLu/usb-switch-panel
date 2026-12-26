@@ -62,19 +62,23 @@ curl -sf http://127.0.0.1:22380/healthz
 }
 ```
 
-## 4. 可用的 MCP 工具
+## 4. 可用的 MCP 工具与资源
+
+建议自动化脚本与 AI Agent 首次接入或执行写入前，先调用只读工具 `switch_get_policy`（或读取资源 `usb-switch://config/policy`）了解当前限频、冷却、并发规范与实时剩余配额。
 
 | 工具名 | 说明 | 常用参数 |
 |---|---|---|
+| `switch_get_policy` | 只读查询本工具配置项、限频/冷却/并发/缓存规范与各开关实时剩余配额（不含敏感凭据） | `device_id?` |
 | `switch_list_devices` | 列出所有已配置开关、当前活动项、缓存状态与剩余冷却秒数 | 无 |
-| `switch_status` | 查询开关当前状态（只读，不受限频限制） | `device_id?`, `port?`, `refresh?=true`, `caller?` |
-| `switch_on` | 打开指定开关（受操作间隔与次数护栏保护） | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_status` | 查询开关当前状态（只读，不受写入限频限制；默认 2 秒短时缓存合并，写忙时返回缓存快照） | `device_id?`, `port?`, `refresh?=true`, `force?=false`, `caller?` |
+| `switch_on` | 打开指定开关（受操作间隔、10 分钟 20 次上限与并发忙保护） | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
 | `switch_off` | 关闭指定开关 | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
 | `switch_toggle` | 翻转开关当前状态 | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
 | `switch_cycle` | 执行先关后开循环（先预检 2 次配额，关闭后等待再开启） | `device_id?`, `port?`, `wait_s?=12`, `auto_wait?=true`, `force?=false`, `caller?` |
 
-## 5. 访问安全说明
+## 5. 访问安全与调用规范
 
 - **仅限本机回环**：服务固定监听 `127.0.0.1`，不向局域网暴露，并强制校验 `Host` 与 `Origin` 请求头。
 - **可选身份校验**：若需要区分本机调用方权限，可在设置页启用 Bearer Token 认证并随时轮换 Token。
+- **并发与 `force` 使用规范**：同一开关同时只允许一个写操作，遇忙会立即返回 `error_code="BUSY"` 与预计剩余秒数；写忙期间普通 `switch_status` 自动返回安全缓存快照。`force=true` 仅限人工明确授权应急覆盖，**严禁 AI 在遇到 `RATE_LIMITED`、`COOLDOWN_ACTIVE` 或 `BUSY` 时自动加 `force=true` 重试**，且 `force=true` 永不绕过活跃硬件锁 `BUSY`。
 - **独立超时隔离**：串口通信在独立子进程中受 5 秒超时保护；若适配器阻塞，MCP 请求会明确返回 `IO_TIMEOUT` 或 `IO_STUCK` 错误码，不会导致服务无响应。

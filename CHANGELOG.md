@@ -2,6 +2,22 @@
 
 All notable changes to `usb-switch-panel` are documented in this file.
 
+## [1.0.2] - 2026-12-26
+
+### Added
+- Read-only MCP tool `switch_get_policy` and matching resource `usb-switch://config/policy` returning sanitized configuration, concurrency/cache/rate rules, and live switch quota (`ops_remaining_in_window`, `next_slot_in_s`, `can_cycle_now`, cooldowns) with zero secret or SSH credential exposure.
+- Short-term hardware read coalescing (`status_cache_ttl_s`, default `2.0s`) for external `switch_status(refresh=True)` calls, with direct hardware bypass for GUI/tray/startup refreshes and explicit `force=True`, while never caching `unknown` or `error` states.
+- Non-blocking per-resource write locking: concurrent writes immediately fail fast with `error_code="BUSY"` (with `busy_action`, `busy_detail`, `estimated_remaining_s`, and `retry_after_s`; never bypassed by `force=True`), while concurrent read-only `switch_status` calls return a safe cached snapshot (`cache_reason="busy"`, `busy=True`).
+- One-click restore defaults in Settings: **Restore Defaults** per switch (resets serial & guard parameters while preserving ID/name/driver/port) and **Reset to Defaults…** globally (with confirmation dialog and optional tunnel cleanup, strictly preserving `switch_state.json`, language, `mcp.token`, and autostart registry).
+
+### Changed
+- Raised default 10-minute sliding-window limit `max_ops_in_window` from `5` to `20` to accommodate intensive repetitive testing while retaining rate protection.
+- Enriched `RATE_LIMITED` and `COOLDOWN_ACTIVE` responses with `next_slot_in_s` / `retry_after_s`, and hardened `force` tool descriptions and `control_switch` prompt guidance against automated AI retries with `force=true`.
+
+### Fixed
+- Eliminated COM port dropdown window focus stealing and second-click flicker/reopen by applying Win32 `WS_EX_NOACTIVATE` (64-bit `GetWindowLongPtrW`/`SetWindowLongPtrW` + `GetAncestor(GA_ROOT)`), coordinate-checked `<Configure>`, and external-focus dismissal.
+- Logged tray notification exceptions instead of silently swallowing them, echoed update-check progress and results into the open Settings status bar, and added a Windows `SHQueryUserNotificationState` check with non-intrusive fallback dialog for user-triggered tray update checks when balloons are suppressed.
+
 ## [1.0.1] - 2026-12-26
 
 ### Added

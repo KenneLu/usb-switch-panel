@@ -272,6 +272,67 @@ def apply_dark_titlebar(win: Any) -> None:
         pass
 
 
+def apply_noactivate_exstyle(win: Any) -> bool:
+    """为下拉弹窗施加 WS_EX_NOACTIVATE，避免点击弹出或选口时抢夺主面板焦点导致闪烁。"""
+    if os.name != "nt":
+        return False
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetAncestor.restype = wintypes.HWND
+        raw_hwnd = int(win.winfo_id())
+        # GA_ROOT=2 仅沿父窗口链查找，不会跨 owner 链误改主面板样式
+        hwnd = u32.GetAncestor(raw_hwnd, 2) or raw_hwnd
+
+        gwl_exstyle = -20
+        ws_ex_noactivate = 0x08000000
+        if hasattr(u32, "GetWindowLongPtrW") and hasattr(u32, "SetWindowLongPtrW"):
+            u32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            cur = int(u32.GetWindowLongPtrW(hwnd, gwl_exstyle))
+            u32.SetWindowLongPtrW(hwnd, gwl_exstyle, cur | ws_ex_noactivate)
+        else:
+            u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.GetWindowLongW.restype = ctypes.c_long
+            u32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            u32.SetWindowLongW.restype = ctypes.c_long
+            cur = int(u32.GetWindowLongW(hwnd, gwl_exstyle))
+            u32.SetWindowLongW(hwnd, gwl_exstyle, cur | ws_ex_noactivate)
+
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        swp_flags = 0x0002 | 0x0001 | 0x0004 | 0x0010 | 0x0020
+        u32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, swp_flags)
+        return True
+    except Exception:
+        return False
+
+
+def _query_windows_notification_state() -> int:
+    """只读查询 Windows 通知状态（5 = QUNS_ACCEPTS_NOTIFICATIONS）；非 Windows 或异常默认返回 5。"""
+    if os.name != "nt":
+        return 5
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+        state = ctypes.c_int(5)
+        hr = int(shell32.SHQueryUserNotificationState(ctypes.byref(state)))
+        return int(state.value) if hr == 0 else 5
+    except Exception:
+        return 5
+
+
 def tray_state_key(status: str, has_tunnel: bool) -> str:
     base = status if status in ("on", "off", "unknown", "error", "busy") else "unknown"
     return f"{base}_tunnel" if has_tunnel else base
@@ -624,7 +685,7 @@ class SwitchPanelApp:
         self._panel_hover: str | None = None
         self._panel_scale: float = get_system_dpi_scale()
         self._port_menu_win: Any = None
-        self._port_menu_focusout_at: float = 0.0
+        self._port_menu_anchor: tuple[int, int] | None = None
         self._settings_win: Any = None
         self._help_win: Any = None
 
@@ -646,6 +707,7 @@ class SwitchPanelApp:
             token_store=self.token_store,
             runtime_path=self.runtime_path,
             docs_dir=self.docs_dir,
+            tunnel_summary_getter=lambda: self.tunnel_manager.summary() if getattr(self, "tunnel_manager", None) is not None else {},
             on_status_change=lambda _s: self._on_backend_changed(),
             log=self.log,
         )
@@ -776,13 +838,49 @@ class SwitchPanelApp:
         if self._panel_win is not None:
             self.ui_post(self._render_panel_only)
 
-    def notify(self, message: str) -> None:
-        self.log("notify:", message)
-        if self.tray_icon is not None:
+    def _is_settings_open(self) -> bool:
+        sw = self._settings_win
+        if sw is None:
+            return False
+        try:
+            return bool(sw.win.winfo_exists())
+        except Exception:
+            return False
+
+    def _echo_settings_status(self, message: str) -> None:
+        sw = self._settings_win
+        if sw is not None:
             try:
-                self.tray_icon.notify(message, t("app_title"))
+                sw.set_status(message)
             except Exception:
                 pass
+
+    def _show_update_info_fallback(self, message: str) -> None:
+        # 严格在唯一 Tk UI 线程内判断设置窗状态，绝不跨线程调用 winfo_exists()
+        if self._is_settings_open():
+            return
+        try:
+            from tkinter import messagebox
+
+            messagebox.showinfo(t("update_check_title"), message, parent=self._ui_root)
+        except Exception as exc:
+            self.log("update info fallback failed:", exc)
+
+    def notify(self, message: str) -> bool:
+        self.log("notify:", message)
+        if self._settings_win is not None:
+            self.ui_post(lambda m=message: self._echo_settings_status(m))
+        quns = _query_windows_notification_state()
+        if quns != 5:
+            self.log(f"tray notify: Windows notification state={quns} (suppressed/busy)")
+        if self.tray_icon is None:
+            return False
+        try:
+            self.tray_icon.notify(message, t("app_title"))
+            return quns == 5
+        except Exception as exc:
+            self.log(f"tray balloon failed: {type(exc).__name__}: {exc}")
+            return False
 
     # ---------------- 快捷控制面板（仅在 UI 线程调用） ----------------
 
@@ -806,7 +904,9 @@ class SwitchPanelApp:
         win.configure(bg="#0a0e14")
         win.resizable(False, False)
         win.protocol("WM_DELETE_WINDOW", self._hide_panel)
-        win.bind("<Configure>", lambda _e: self._close_port_menu())
+        win.bind("<Configure>", self._on_panel_configure)
+        win.bind("<Escape>", lambda _e: self._close_port_menu())
+        win.bind("<FocusOut>", self._on_panel_focus_out)
         win.update_idletasks()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
@@ -894,43 +994,72 @@ class SwitchPanelApp:
                 pass
         self._show_panel()
 
-    def _close_port_menu(self, *, from_focusout: bool = False) -> None:
+    def _close_port_menu(self) -> None:
         win = self._port_menu_win
         self._port_menu_win = None
+        self._port_menu_anchor = None
         if win is not None:
-            if from_focusout:
-                self._port_menu_focusout_at = time.monotonic()
             try:
                 if win.winfo_exists():
                     win.destroy()
             except Exception:
                 pass
 
+    def _on_panel_configure(self, _event: Any = None) -> None:
+        """仅当主面板真实移动坐标变化时关闭下拉，避免窗口重激活 Configure 误杀。"""
+        if self._port_menu_win is None or self._panel_win is None or self._port_menu_anchor is None:
+            return
+        try:
+            cur = (int(self._panel_win.winfo_rootx()), int(self._panel_win.winfo_rooty()))
+        except Exception:
+            return
+        if cur != self._port_menu_anchor:
+            self._close_port_menu()
+
+    def _on_panel_focus_out(self, _event: Any = None) -> None:
+        """切换到其他外部应用或同进程设置/帮助窗口时自动收起下拉窗。"""
+        if self._port_menu_win is None or self._panel_win is None:
+            return
+
+        def _check_external_focus() -> None:
+            if self._port_menu_win is None or self._panel_win is None:
+                return
+            try:
+                if self._panel_win.winfo_exists():
+                    focused = self._panel_win.focus_displayof()
+                    focused_top = focused.winfo_toplevel() if focused is not None else None
+                    if focused_top not in (self._panel_win, self._port_menu_win):
+                        self._close_port_menu()
+            except Exception:
+                pass
+
+        try:
+            self._panel_win.after(20, _check_external_focus)
+        except Exception:
+            pass
+
     def _toggle_port_menu(self) -> None:
-        """端口下拉按钮点击切换：用 FocusOut 时间戳去抖，彻底消除二次点击闪烁重弹。"""
+        """端口下拉按钮点击切换（无焦点抢夺，已开即关、已关即开）。"""
         win = self._port_menu_win
         if win is not None:
             try:
                 if win.winfo_exists():
-                    self._close_port_menu(from_focusout=False)
+                    self._close_port_menu()
                     return
             except Exception:
                 self._port_menu_win = None
-        if self._port_menu_focusout_at > 0.0 and (time.monotonic() - self._port_menu_focusout_at) < 0.25:
-            self._port_menu_focusout_at = 0.0
-            return
-        self._port_menu_focusout_at = 0.0
+                self._port_menu_anchor = None
         self._open_port_menu()
 
     def _open_port_menu(self) -> None:
-        """端口下拉弹窗：单弹窗互斥、唯一行高单源、屏底边界钳制、Esc 关闭与悬浮高亮。"""
+        """端口下拉弹窗：WS_EX_NOACTIVATE 不抢主面板焦点、单弹窗互斥、唯一行高单源、屏底边界钳制。"""
         import tkinter as tk
         from PIL import ImageTk
         import panel_render
 
         if self.manager.get_snapshot().get("busy"):
             return
-        self._close_port_menu(from_focusout=False)
+        self._close_port_menu()
         ports = self.manager.list_serial_candidates()
         current_port = str(self.manager.get_snapshot().get("endpoint") or "")
         scale = self._panel_scale
@@ -938,8 +1067,11 @@ class SwitchPanelApp:
         img = panel_render.render_port_menu(ports, current_port, scale=scale, hover_idx=-1)
         top = tk.Toplevel(self._panel_win)
         top.overrideredirect(True)
+        top.transient(self._panel_win)
+        top.attributes("-topmost", True)
         top.configure(bg="#0a0e14")
         self._port_menu_win = top
+        self._port_menu_anchor = (int(self._panel_win.winfo_rootx()), int(self._panel_win.winfo_rooty()))
 
         btn_x1, btn_y1, _btn_x2, btn_y2 = panel_render.button_rect("port", scale)
         screen_w = top.winfo_screenwidth()
@@ -974,37 +1106,32 @@ class SwitchPanelApp:
 
         def _on_click(evt: Any) -> None:
             idx = panel_render.port_menu_hit_index(evt.y, len(ports), scale)
-            self._close_port_menu(from_focusout=False)
+            self._close_port_menu()
             if 0 <= idx < len(ports):
                 self.manager.set_active_serial_port(ports[idx], persist=True)
                 self._dispatch_action("status", source="gui")
 
-        def _focus_later() -> None:
-            try:
-                if top.winfo_exists():
-                    top.focus_force()
-            except Exception:
-                pass
-
         cv.bind("<Motion>", _on_motion)
         cv.bind("<Leave>", lambda _e: _redraw(-1))
         cv.bind("<Button-1>", _on_click)
-        top.bind("<Escape>", lambda _e: self._close_port_menu(from_focusout=False))
-        top.bind("<FocusOut>", lambda _e: self._close_port_menu(from_focusout=True))
-        top.after(40, _focus_later)
+        top.bind("<Escape>", lambda _e: self._close_port_menu())
+        top.update_idletasks()
+        apply_noactivate_exstyle(top)
 
     def _on_panel_click(self, event: Any) -> None:
         import panel_render
 
         name = panel_render.hit_test(event.x, event.y, self._panel_scale)
+        if name == "port":
+            self._toggle_port_menu()
+            return
+        self._close_port_menu()
         if name == "on":
             self._dispatch_action("on", source="gui")
         elif name == "off":
             self._dispatch_action("off", source="gui")
         elif name == "refresh":
             self._dispatch_action("status", source="gui")
-        elif name == "port":
-            self._toggle_port_menu()
         elif name == "probe":
             self._dispatch_probe()
         elif name == "help":
@@ -1070,7 +1197,7 @@ class SwitchPanelApp:
             docs_dir=self.docs_dir,
             on_config_saved=self._on_config_saved,
             on_language_changed=self._change_language,
-            on_check_update=self.check_update_async,
+            on_check_update=lambda: self.check_update_async(from_tray=False),
             on_download_update=self.download_and_update_async,
             on_open_logs=self.open_log_dir,
             on_open_help=self._open_help,
@@ -1080,10 +1207,22 @@ class SwitchPanelApp:
         )
         self._settings_win.focus()
 
+    def _sync_help_port(self) -> None:
+        hw = self._help_win
+        if hw is not None:
+            try:
+                if hw.win.winfo_exists():
+                    port = int(self.mcp_server.status_snapshot().get("port") or DEFAULT_MCP_PORT)
+                    hw.reload(mcp_port=port)
+            except Exception:
+                pass
+
     def _on_config_saved(self, new_cfg: dict[str, Any]) -> None:
         self.cfg = self.manager.update_config(new_cfg, persist=True)
         self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
         self._on_backend_changed()
+        if self._help_win is not None:
+            self.ui_post(self._sync_help_port)
 
     def _change_language(self, lang: str) -> None:
         i18n.init(lang)
@@ -1127,16 +1266,29 @@ class SwitchPanelApp:
 
     # ---------------- 在线更新 ----------------
 
-    def check_update_async(self) -> None:
+    def check_update_async(self, *, from_tray: bool = False) -> None:
         """统一走 template.update_ui.run_check_flow（在 check 闭包内传 force=True）。"""
         lang = i18n.current_lang()
+        notify_state = {"count": 0}
 
         def _check() -> dict[str, Any]:
             return update_helper.check_update(VERSION, force=True, lang=lang)
 
+        def _notify_check(msg: str) -> None:
+            notify_state["count"] += 1
+            delivered = self.notify(msg)
+            is_final = notify_state["count"] >= 2
+            suppress_dialog = os.environ.get("USB_SWITCH_PANEL_NO_ERROR_DIALOG", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            if from_tray and is_final and (not delivered) and (not suppress_dialog):
+                self.ui_post(lambda m=msg: self._show_update_info_fallback(m))
+
         update_ui.run_check_flow(
             _check,
-            self.notify,
+            _notify_check,
             VERSION,
             lang=lang,
             on_result=lambda _res: self._refresh_tray_menu(force=True),
@@ -1380,7 +1532,7 @@ class SwitchPanelApp:
             pystray.MenuItem(t("menu_language"), lang_menu),
             pystray.MenuItem(t("menu_autostart"), lambda _i, _m: self._toggle_autostart(), checked=lambda _m: autostart.is_autostart_enabled()),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(t("menu_check_update"), lambda _i, _m: self.check_update_async()),
+            pystray.MenuItem(t("menu_check_update"), lambda _i, _m: self.check_update_async(from_tray=True)),
         ]
         if latest:
             items.append(

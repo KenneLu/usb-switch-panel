@@ -19,7 +19,12 @@ for _p in (str(TESTS_DIR), str(SRC)):
 import _cleanup  # noqa: E402
 from drivers.mock_driver import MockSwitchDriver  # noqa: E402
 from switch_manager import (  # noqa: E402
+    DEFAULT_DEVICE_GUARD,
+    DEFAULT_MCP_PORT,
+    DEFAULT_STATUS_CACHE_TTL_S,
     SwitchManager,
+    build_reset_defaults_config,
+    build_reset_device_params,
     load_app_config,
     normalize_config,
     save_app_config,
@@ -246,6 +251,263 @@ class TestSwitchManager(unittest.TestCase):
             res = mgr.execute("status", port="MOCK-OTHER", source="mcp")
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "PORT_MISMATCH")
+
+    def test_status_cache_ttl_coalescing_and_bypass(self) -> None:
+        drv = MockSwitchDriver()
+        clock = [5000.0]
+        with _cleanup.scratch("mgr-ttl") as td:
+            mgr = SwitchManager(
+                self._make_mock_config(min_interval_s=0.0, off_to_on_min_s=0.0, status_cache_ttl_s=2.0),
+                state_path=Path(td) / "state.json",
+                driver_resolver=lambda _k: drv,
+                now_fn=lambda: clock[0],
+            )
+            # 1. 首次外部查询 -> 真查硬件
+            r1 = mgr.execute("status", refresh=True, source="mcp:a")
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["cached"])
+            self.assertEqual(len(drv.calls), 1)
+
+            # 2. 0.5s 后外部再次查询 -> 命中 TTL 缓存，不增硬件调用
+            clock[0] += 0.5
+            r2 = mgr.execute("status", refresh=True, source="mcp:b")
+            self.assertTrue(r2["ok"])
+            self.assertTrue(r2["cached"])
+            self.assertEqual(r2["cache_reason"], "ttl")
+            self.assertAlmostEqual(r2["cache_age_s"], 0.5, places=1)
+            self.assertEqual(len(drv.calls), 1)
+
+            # 3. GUI / tray / startup 与 force=True / bypass_cache=True 均穿透直刷硬件
+            for src, extra in (
+                ("gui", {}),
+                ("tray", {}),
+                ("startup", {}),
+                ("mcp:c", {"force": True}),
+                ("mcp:d", {"bypass_cache": True}),
+            ):
+                before = len(drv.calls)
+                rx = mgr.execute("status", refresh=True, source=src, **extra)
+                self.assertTrue(rx["ok"])
+                self.assertFalse(rx["cached"], f"expected bypass for {src} {extra}")
+                self.assertEqual(len(drv.calls), before + 1)
+
+            # 4. 超过 2.0s TTL 后外部查询再次查硬件
+            clock[0] += 2.5
+            before = len(drv.calls)
+            r_exp = mgr.execute("status", refresh=True, source="mcp:e")
+            self.assertTrue(r_exp["ok"])
+            self.assertFalse(r_exp["cached"])
+            self.assertEqual(len(drv.calls), before + 1)
+
+            # 5. 错误态永不缓存（先推进时钟越过 TTL 使本次查硬件命中故障，再立刻查询验证不缓存错误）
+            clock[0] += 3.0
+            drv.inject_fault("MOCK-1", error_code="NO_RESPONSE", error="no reply")
+            r_err = mgr.execute("status", refresh=True, source="mcp:f")
+            self.assertFalse(r_err["ok"])
+            before = len(drv.calls)
+            r_rec = mgr.execute("status", refresh=True, source="mcp:f")
+            self.assertTrue(r_rec["ok"])
+            self.assertFalse(r_rec["cached"])
+            self.assertEqual(len(drv.calls), before + 1)
+
+    def test_concurrent_write_rejects_busy_and_status_returns_cached_snapshot(self) -> None:
+        drv = MockSwitchDriver()
+        with _cleanup.scratch("mgr-busy") as td:
+            mgr = SwitchManager(
+                self._make_mock_config(min_interval_s=0.0, off_to_on_min_s=0.45, status_cache_ttl_s=0.0),
+                state_path=Path(td) / "state.json",
+                driver_resolver=lambda _k: drv,
+            )
+            done = threading.Event()
+
+            def _run_cycle():
+                mgr.execute("cycle", wait_s=0.45, source="mcp:owner")
+                done.set()
+
+            th = threading.Thread(target=_run_cycle, daemon=True)
+            th.start()
+            time.sleep(0.08)
+
+            # 1. 并发写操作立即非阻塞拒绝 BUSY
+            r_write = mgr.execute("off", source="mcp:rival")
+            self.assertFalse(r_write["ok"])
+            self.assertEqual(r_write["error_code"], "BUSY")
+            self.assertTrue(r_write["busy"])
+            self.assertEqual(r_write["busy_action"], "cycle")
+            self.assertGreater(r_write["estimated_remaining_s"], 0.0)
+            self.assertGreater(r_write["retry_after_s"], 0.0)
+
+            # 2. force=True 绝不绕过 BUSY
+            r_force = mgr.execute("off", force=True, source="mcp:rival")
+            self.assertFalse(r_force["ok"])
+            self.assertEqual(r_force["error_code"], "BUSY")
+
+            # 3. 写忙期间普通 status 返回安全缓存快照
+            r_st = mgr.execute("status", refresh=True, source="mcp:observer")
+            self.assertTrue(r_st["ok"])
+            self.assertTrue(r_st["cached"])
+            self.assertEqual(r_st["cache_reason"], "busy")
+            self.assertTrue(r_st["busy"])
+            self.assertEqual(r_st["busy_action"], "cycle")
+
+            # 4. 写忙期间 status(force=True) 返回 BUSY
+            r_st_force = mgr.execute("status", refresh=True, force=True, source="mcp:observer")
+            self.assertFalse(r_st_force["ok"])
+            self.assertEqual(r_st_force["error_code"], "BUSY")
+
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertFalse(mgr.any_busy())
+
+    def test_retry_after_and_get_policy_info_live_quota(self) -> None:
+        drv = MockSwitchDriver()
+        clock = [6000.0]
+        with _cleanup.scratch("mgr-policy") as td:
+            mgr = SwitchManager(
+                self._make_mock_config(min_interval_s=5.0, off_to_on_min_s=10.0, window_s=600.0, max_ops_in_window=3),
+                state_path=Path(td) / "state.json",
+                driver_resolver=lambda _k: drv,
+                now_fn=lambda: clock[0],
+            )
+            self.assertTrue(mgr.execute("off", source="gui")["ok"])
+            clock[0] += 2.0
+            r_cd = mgr.execute("on", auto_wait=False, source="mcp")
+            self.assertEqual(r_cd["error_code"], "COOLDOWN_ACTIVE")
+            self.assertAlmostEqual(r_cd["retry_after_s"], 8.0, places=1)
+
+            clock[0] += 15.0
+            self.assertTrue(mgr.execute("on", source="gui")["ok"])
+            # 已用 2/3 配额 -> cycle 需要 2 个槽位，必须报 RATE_LIMITED 且给出 next_slot_in_s
+            clock[0] += 15.0
+            r_rl = mgr.execute("cycle", source="mcp")
+            self.assertEqual(r_rl["error_code"], "RATE_LIMITED")
+            self.assertAlmostEqual(r_rl["next_slot_in_s"], 568.0, places=1)
+            self.assertEqual(r_rl["retry_after_s"], r_rl["next_slot_in_s"])
+
+            info = mgr.get_policy_info()
+            self.assertTrue(info["ok"])
+            live = info["devices"][0]["live"]
+            self.assertEqual(live["ops_used_in_window"], 2)
+            self.assertEqual(live["ops_remaining_in_window"], 1)
+            self.assertFalse(live["can_cycle_now"])
+
+            missing = mgr.get_policy_info(device_id="no-such-dev")
+            self.assertFalse(missing["ok"])
+            self.assertEqual(missing["error_code"], "DEVICE_NOT_FOUND")
+
+    def test_cycle_after_off_within_ttl_returns_busy_not_ttl(self) -> None:
+        drv = MockSwitchDriver()
+        clock = [8000.0]
+        in_cycle_wait = threading.Event()
+        release_cycle_wait = threading.Event()
+
+        def _gate_sleep(_s: float) -> None:
+            in_cycle_wait.set()
+            release_cycle_wait.wait(timeout=3.0)
+            clock[0] += 5.0
+
+        with _cleanup.scratch("mgr-busy-ttl") as td:
+            mgr = SwitchManager(
+                self._make_mock_config(
+                    min_interval_s=0.0,
+                    off_to_on_min_s=0.0,
+                    status_cache_ttl_s=2.0,
+                ),
+                state_path=Path(td) / "state.json",
+                driver_resolver=lambda _k: drv,
+                now_fn=lambda: clock[0],
+                sleep_fn=_gate_sleep,
+            )
+            done = threading.Event()
+            res_box: dict[str, object] = {}
+
+            def _run_cycle() -> None:
+                res_box["cycle"] = mgr.execute("cycle", wait_s=5.0, source="mcp:worker")
+                done.set()
+
+            threading.Thread(target=_run_cycle, daemon=True).start()
+            self.assertTrue(in_cycle_wait.wait(timeout=2.0))
+
+            # off 刚成功 0.5s（处于 2.0s TTL 窗口内），但 cycle 仍在忙态等待：必须走 busy 快照而非 ttl
+            clock[0] += 0.5
+            r_st = mgr.execute("status", refresh=True, source="mcp:observer")
+            self.assertTrue(r_st["ok"])
+            self.assertTrue(r_st["cached"])
+            self.assertEqual(r_st["cache_reason"], "busy")
+            self.assertTrue(r_st["busy"])
+            self.assertEqual(r_st["busy_action"], "cycle")
+            self.assertGreater(r_st["estimated_remaining_s"], 0.0)
+
+            release_cycle_wait.set()
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertTrue(res_box["cycle"]["ok"])
+
+    def test_off_to_on_remaining_aligned_with_compute_need_wait_regardless_of_status(self) -> None:
+        drv = MockSwitchDriver()
+        clock = [9000.0]
+        with _cleanup.scratch("mgr-off-to-on-align") as td:
+            mgr = SwitchManager(
+                self._make_mock_config(min_interval_s=2.0, off_to_on_min_s=10.0, max_ops_in_window=20),
+                state_path=Path(td) / "state.json",
+                driver_resolver=lambda _k: drv,
+                now_fn=lambda: clock[0],
+            )
+            self.assertTrue(mgr.execute("off", source="gui")["ok"])
+            clock[0] += 2.0
+            # force=True 强制开启后，当前 status="on"，但距 last_off 仅过 2s（仍小于 off_to_on_min_s=10s）
+            self.assertTrue(mgr.execute("on", force=True, source="gui")["ok"])
+            clock[0] += 1.0  # 距 last_off 过 3s -> 剩余 7.0s
+
+            live = mgr.get_policy_info()["devices"][0]["live"]
+            self.assertEqual(live["status"], "on")
+            self.assertAlmostEqual(live["off_to_on_remaining_s"], 7.0, places=1)
+            self.assertAlmostEqual(live["cooldown_remaining_s"], 7.0, places=1)
+
+            # 与真实执行拦截的 retry_after_s 完全一致
+            r_cd = mgr.execute("on", auto_wait=False, source="mcp")
+            self.assertFalse(r_cd["ok"])
+            self.assertEqual(r_cd["error_code"], "COOLDOWN_ACTIVE")
+            self.assertAlmostEqual(r_cd["retry_after_s"], live["off_to_on_remaining_s"], places=1)
+
+    def test_reset_helpers_and_default_max_ops_20(self) -> None:
+        self.assertEqual(DEFAULT_DEVICE_GUARD["max_ops_in_window"], 20)
+        self.assertEqual(DEFAULT_DEVICE_GUARD["status_cache_ttl_s"], DEFAULT_STATUS_CACHE_TTL_S)
+
+        dirty_dev = {
+            "id": "lab-1",
+            "name": "实验室开关",
+            "driver": "serial_ch340_4b",
+            "options": {"port": "MOCK_PORT", "baud": 115200, "read_wait_s": 0.9, "io_timeout_s": 12.0},
+            "guard": {"min_interval_s": 1.0, "off_to_on_min_s": 2.0, "window_s": 60.0, "max_ops_in_window": 99, "status_cache_ttl_s": 15.0},
+        }
+        reset_dev = build_reset_device_params(dirty_dev)
+        self.assertEqual(reset_dev["id"], "lab-1")
+        self.assertEqual(reset_dev["name"], "实验室开关")
+        self.assertEqual(reset_dev["options"]["port"], "MOCK_PORT")
+        self.assertEqual(reset_dev["options"]["baud"], 9600)
+        self.assertEqual(reset_dev["options"]["io_timeout_s"], 5.0)
+        self.assertEqual(reset_dev["guard"]["max_ops_in_window"], 20)
+        self.assertEqual(reset_dev["guard"]["status_cache_ttl_s"], 2.0)
+
+        dirty_cfg = {
+            "language": "en",
+            "active_device_id": "lab-1",
+            "start_tunnels_on_launch": True,
+            "quit_stop_tunnels": True,
+            "tunnel_probe_interval_sec": 300,
+            "mcp": {"enabled": False, "host": "127.0.0.1", "port": 24000, "auth_enabled": True},
+            "devices": [dirty_dev],
+            "targets": [{"name": "VM1", "user": "u", "host": "h", "port": 22, "key": "", "remote_port": 22380, "enabled": True}],
+        }
+        keep_tun = build_reset_defaults_config(dirty_cfg, clear_tunnels=False)
+        self.assertEqual(keep_tun["language"], "en")
+        self.assertEqual(keep_tun["mcp"], {"enabled": True, "host": "127.0.0.1", "port": DEFAULT_MCP_PORT, "auth_enabled": False})
+        self.assertFalse(keep_tun["start_tunnels_on_launch"])
+        self.assertEqual(keep_tun["devices"][0]["options"]["port"], "MOCK_PORT")
+        self.assertEqual(keep_tun["devices"][0]["guard"]["max_ops_in_window"], 20)
+        self.assertEqual(len(keep_tun["targets"]), 1)
+
+        drop_tun = build_reset_defaults_config(dirty_cfg, clear_tunnels=True)
+        self.assertEqual(drop_tun["targets"], [])
 
 
 if __name__ == "__main__":

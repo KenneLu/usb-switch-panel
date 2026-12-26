@@ -380,11 +380,19 @@ class TunnelManager:
                 )
                 self._states[key]["name"] = t.get("name") or t.get("host") or key
                 self._states[key]["enabled"] = bool(t.get("enabled", True))
+            stale_runners: list[tunnel_kit.TunnelTarget] = []
             for stale in list(self._runners):
                 if stale not in active_keys:
-                    self._runners.pop(stale, None)
+                    runner = self._runners.pop(stale, None)
+                    if runner is not None:
+                        stale_runners.append(runner)
                     self._states.pop(stale, None)
                     self._wanted.pop(stale, None)
+        for runner in stale_runners:
+            try:
+                runner.stop_owned_only()
+            except Exception as exc:
+                self._log("stale tunnel runner stop failed:", exc)
         self._emit_change()
 
     def connect_target(self, target: dict[str, Any], *, wait_verify_s: float = 5.0) -> tuple[bool, str]:
@@ -441,20 +449,40 @@ class TunnelManager:
         self._set_state(key, False, tunnel_kit.STATE_NONE, detail)
         return False, detail
 
-    def disconnect_target(self, target: dict[str, Any], *, stop_adopted: bool = True) -> None:
-        """用户主动断开或退出勾选断开：先停 OWNED，再按精确逐参数签名补停收养态。"""
+    def disconnect_target(
+        self,
+        target: dict[str, Any],
+        *,
+        stop_adopted: bool = True,
+        local_port: int | None = None,
+    ) -> None:
+        """用户主动断开、跨端口重建或清空目标：先停 OWNED，再按精确逐参数签名补停收养态。"""
         key = target_key(target)
-        lp = self._local_port()
+        lp = int(local_port) if local_port is not None and int(local_port) > 0 else self._local_port()
         with self._lock:
             self._wanted[key] = False
             runner = self._runners.get(key)
+            tracked = (key in self._runners) or (key in self._states)
         if runner is not None:
             runner.stop_owned_only()
         if stop_adopted:
             _stop_adopted_processes(target, lp, process_iter_fn=self._process_iter_fn, log=self._log)
             if runner is not None:
                 runner.state = tunnel_kit.STATE_NONE
-        self._set_state(key, False, tunnel_kit.STATE_NONE, "")
+        if tracked:
+            self._set_state(key, False, tunnel_kit.STATE_NONE, "")
+
+    def disconnect_targets(
+        self,
+        targets: list[dict[str, Any]],
+        *,
+        stop_adopted: bool = True,
+        local_port: int | None = None,
+    ) -> None:
+        """按显式目标快照与可选旧本地端口批量断开隧道（不受后续 sync_targets 清空影响）。"""
+        for t in targets:
+            if isinstance(t, dict) and str(t.get("host") or "").strip():
+                self.disconnect_target(t, stop_adopted=stop_adopted, local_port=local_port)
 
     def connect_all_enabled(self) -> tuple[bool, str]:
         with self._lock:
@@ -470,11 +498,10 @@ class TunnelManager:
             return False, "；".join(errors)
         return True, f"已连接 {len(targets)} 条隧道"
 
-    def disconnect_all(self, *, stop_adopted: bool = True) -> None:
+    def disconnect_all(self, *, stop_adopted: bool = True, local_port: int | None = None) -> None:
         with self._lock:
             targets = [copy.deepcopy(t) for t in self._targets]
-        for t in targets:
-            self.disconnect_target(t, stop_adopted=stop_adopted)
+        self.disconnect_targets(targets, stop_adopted=stop_adopted, local_port=local_port)
 
     def probe_and_heal_once(self) -> dict[str, Any]:
         """后台巡检单轮：仅对 wanted 目标执行 tunnel_kit.monitor_once() 自愈，其余仅只读探活。"""

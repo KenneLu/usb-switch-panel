@@ -62,19 +62,23 @@ curl -sf http://127.0.0.1:22380/healthz
 }
 ```
 
-## 4. Exposed MCP Tools
+## 4. Exposed MCP Tools and Resources
+
+Automation scripts and AI agents should call the read-only `switch_get_policy` tool (or read `usb-switch://config/policy`) first to inspect active limits, cooldowns, concurrency rules, and live remaining quota before issuing write requests.
 
 | Tool | Description | Key Arguments |
 |---|---|---|
+| `switch_get_policy` | Read-only snapshot of tool config, rate limits, cooldowns, concurrency policy, and live remaining quota (no secrets) | `device_id?` |
 | `switch_list_devices` | List configured USB switches, active switch, cached states, and remaining cooldowns | none |
-| `switch_status` | Query current on/off state (read-only, exempt from rate guard) | `device_id?`, `port?`, `refresh?=true`, `caller?` |
-| `switch_on` | Turn the switch ON with interval and rate guards | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
+| `switch_status` | Query current on/off state (read-only, exempt from write rate guard; coalesces healthy reads within 2 s TTL and returns cached snapshot when busy) | `device_id?`, `port?`, `refresh?=true`, `force?=false`, `caller?` |
+| `switch_on` | Turn the switch ON with interval, 20 ops / 10 min limit, and BUSY guards | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
 | `switch_off` | Turn the switch OFF | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
 | `switch_toggle` | Toggle the switch on/off state | `device_id?`, `port?`, `auto_wait?=true`, `force?=false`, `caller?` |
 | `switch_cycle` | Run an OFF -> wait -> ON cycle (pre-checks 2-op quota before sending OFF) | `device_id?`, `port?`, `wait_s?=12`, `auto_wait?=true`, `force?=false`, `caller?` |
 
-## 5. Access Security
+## 5. Access Security and Caller Rules
 
 - **Loopback Only**: Binds strictly to `127.0.0.1` and validates `Host` and `Origin` headers against cross-site and DNS-rebinding requests.
 - **Optional Bearer Token**: Enable token authentication in Settings whenever local callers require explicit credentials, and rotate the token at any time.
+- **Concurrency and `force` Guidance**: Only one write executes per switch at a time; concurrent writes fail fast with `error_code="BUSY"` and an estimated remaining time, while normal `switch_status` reads return a cached snapshot with `busy=true`. Reserve `force=true` strictly for explicit human-authorized emergency overrides — **AI agents must never auto-enable `force=true` after `RATE_LIMITED`, `COOLDOWN_ACTIVE`, or `BUSY`**, and `force=true` never bypasses an active `BUSY` hardware lock.
 - **Isolated Serial Timeout**: Serial transactions run inside a short-lived worker process with a 5-second hard timeout; if an adapter stalls, MCP callers receive explicit `IO_TIMEOUT` or `IO_STUCK` errors instead of hanging indefinitely.
