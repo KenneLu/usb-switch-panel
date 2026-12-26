@@ -287,9 +287,13 @@ def render_panel(
     last_cmd: str = "—",
     last_source: str = "",
     cooldown_s: float = 0.0,
+    ops_used: int = 0,
+    max_ops: int = 0,
     mcp_info: dict[str, Any] | None = None,
     tunnel_info: dict[str, Any] | None = None,
     message: str = "",
+    notice: str = "",
+    notice_level: str = "info",
     busy: bool = False,
     hover: str | None = None,
     scale: float = 1.0,
@@ -345,15 +349,23 @@ def render_panel(
     d.text((right_x, px(80)), fit_text(d, st_title, _font("ui_b", 32 * s), right_max_w), font=_font("ui_b", 32 * s), fill=WHITE)
     d.text((right_x, px(124)), fit_text(d, st_sub, _font("ui_b", 13 * s), right_max_w), font=_font("ui_b", 13 * s), fill=st_color)
 
-    if status in ("error", "unknown", "busy") and message:
+    desc_color = DIM
+    if busy and message:
         desc_raw = message
+        desc_color = BLUE
+    elif notice:
+        desc_raw = notice
+        desc_color = RED if notice_level == "error" else (ORANGE if notice_level == "warn" else CYAN)
+    elif status in ("error", "unknown") and message:
+        desc_raw = message
+        desc_color = RED if status == "error" else ORANGE
     elif status == "on":
         desc_raw = t("desc_on")
     elif status == "off":
         desc_raw = t("desc_off")
     else:
         desc_raw = message or t("desc_no_port")
-    d.text((right_x, px(148)), fit_text(d, desc_raw, _font("ui", 11 * s), right_max_w), font=_font("ui", 11 * s), fill=DIM)
+    d.text((right_x, px(148)), fit_text(d, desc_raw, _font("ui", 11 * s), right_max_w), font=_font("ui", 11 * s), fill=desc_color)
 
     d.line((px(28), px(176), w - px(28), px(176)), fill=BORDER, width=max(1, px(1)))
     d.line((px(28), px(176), px(74), px(176)), fill=CYAN, width=max(1, px(2)))
@@ -384,6 +396,8 @@ def render_panel(
     src_text = _format_source(last_source)
     if cooldown_s > 0.05:
         cd_text, cd_c = t("cooldown_wait", sec=cooldown_s), ORANGE
+    elif max_ops > 0 and ops_used >= max_ops:
+        cd_text, cd_c = t("mcp_quota_full", used=ops_used, limit=max_ops), ORANGE
     else:
         cd_text, cd_c = t("cooldown_ready"), GREEN
 
@@ -402,11 +416,11 @@ def render_panel(
     f_note = _font("ui", 11 * s)
     ry = px(190)
     row_step = px(26)
-    val_x = px(136)
+    val_x = px(150)
     right_edge = w - px(28)
 
     for label, value, val_c, note, note_c in rows:
-        d.text((px(30), ry), fit_text(d, label, f_lbl, px(100)), font=f_lbl, fill=(150, 165, 185))
+        d.text((px(30), ry), fit_text(d, label, f_lbl, px(114)), font=f_lbl, fill=(150, 165, 185))
         note_w = 0
         if note:
             clipped_note = fit_text(d, note, f_note, px(185))

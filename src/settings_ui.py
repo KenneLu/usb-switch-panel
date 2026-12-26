@@ -426,8 +426,15 @@ class SettingsWindow:
             ttk.Label(form, text=label).grid(row=row_idx, column=0, sticky="w", pady=3, padx=(0, 8))
             widget.grid(row=row_idx, column=1, sticky="ew", pady=3)
 
+        ttk.Label(
+            form,
+            text=t("lbl_mcp_guard_scope_hint"),
+            wraplength=440,
+            foreground="#64748b",
+        ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(4, 2))
+
         actions = ttk.Frame(form)
-        actions.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(10, 0))
+        actions.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Button(actions, text=t("btn_save_device"), command=self._save_device).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text=t("btn_set_active"), command=self._set_active_device).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text=t("btn_test_device"), command=self._test_device).pack(side="left", padx=(0, 6))

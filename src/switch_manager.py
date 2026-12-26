@@ -18,6 +18,12 @@ DEFAULT_MCP_PORT = 23380
 DEFAULT_REMOTE_PORT = 22380
 DEFAULT_STATUS_CACHE_TTL_S = 2.0
 
+
+def _is_mcp_source(source: str) -> bool:
+    """判断操作来源是否为 MCP 外部调用（仅 MCP 受间隔、次数上限与短时缓存约束，面板/托盘手动操作不受限）。"""
+    src = (source or "").strip().lower()
+    return src == "mcp" or src.startswith("mcp:")
+
 DEFAULT_DEVICE_GUARD: dict[str, Any] = {
     "min_interval_s": 5.0,
     "off_to_on_min_s": 10.0,
@@ -973,7 +979,7 @@ class SwitchManager:
                 st["stuck_port"] = ""
                 if res.state in ("on", "off"):
                     st["last_ok_ts"] = now
-                if is_mutating:
+                if is_mutating and _is_mcp_source(source):
                     hist = [ts for ts in (st.get("history_ts") or []) if (now - ts) < guard["window_s"]]
                     hist.append(now)
                     st["history_ts"] = hist
@@ -1015,6 +1021,7 @@ class SwitchManager:
 
         dev_id = dev["id"]
         is_mutating = act in ("on", "off", "toggle", "cycle")
+        is_mcp = _is_mcp_source(source)
         guard = dev.get("guard") or DEFAULT_DEVICE_GUARD
         ttl_s = max(0.0, float(guard.get("status_cache_ttl_s", DEFAULT_STATUS_CACHE_TTL_S)))
 
@@ -1052,8 +1059,8 @@ class SwitchManager:
         op_lock = self._get_op_lock(resource_key)
         endpoint = drv.endpoint_label(opts)
 
-        # 0b. 外部只读刷新短时 TTL 缓存合并（GUI/托盘/启动及 force=True 穿透直刷；绝不缓存 unknown/error）
-        if act == "status" and not bypass_cache and not force and source not in ("gui", "tray", "startup") and ttl_s > 0.0:
+        # 0b. MCP 只读刷新短时 TTL 缓存合并（面板/托盘/启动及 force=True 穿透直刷；绝不缓存 unknown/error）
+        if act == "status" and not bypass_cache and not force and is_mcp and ttl_s > 0.0:
             now_check = self._now_fn()
             with self._state_lock:
                 st = self._device_states.setdefault(dev_id, self._default_runtime_entry())
@@ -1146,9 +1153,9 @@ class SwitchManager:
             if stuck_err is not None:
                 return stuck_err
 
-            # 2. 限频检查（cycle 提前预检 2 次配额，避免关闭后配额不足无法重开）
+            # 2. MCP 限频检查（仅约束 MCP 调用；cycle 提前预检 2 次配额，避免关闭后配额不足无法重开）
             needed_ops = 2 if act == "cycle" else (1 if is_mutating else 0)
-            if needed_ops > 0 and not force:
+            if needed_ops > 0 and is_mcp and not force:
                 with self._state_lock:
                     st = self._device_states[dev_id]
                     history = [ts for ts in (st.get("history_ts") or []) if (now - ts) < guard["window_s"]]
@@ -1167,15 +1174,15 @@ class SwitchManager:
                         "next_slot_in_s": next_slot,
                         "retry_after_s": next_slot,
                         "error": (
-                            f"触发防高频保护：最近 {int(guard['window_s'])}s 内已执行 {len(history)} 次开关操作，"
+                            f"触发 MCP 防高频保护：最近 {int(guard['window_s'])}s 内已执行 {len(history)} 次 MCP 开关操作，"
                             f"本次动作需 {needed_ops} 次配额（上限 {guard['max_ops_in_window']} 次），"
                             f"预计 {next_slot:.1f}s 后释放配额"
                         ),
                     }
 
-            # 3. 冷却检查与等待
+            # 3. MCP 冷却检查与等待（面板与托盘手动操作不受限，立即执行）
             waited_s = 0.0
-            if is_mutating and not force:
+            if is_mutating and is_mcp and not force:
                 check_action = "off" if act == "cycle" else act
                 with self._state_lock:
                     need_wait = self._compute_need_wait(dev, self._device_states[dev_id], check_action, now)
@@ -1189,13 +1196,9 @@ class SwitchManager:
                             "error_code": "COOLDOWN_ACTIVE",
                             "wait_s": wait_round,
                             "retry_after_s": wait_round,
-                            "error": f"距上次操作冷却不足，还需等待 {need_wait:.1f}s",
+                            "error": f"MCP 操作冷却不足，还需等待 {need_wait:.1f}s",
                         }
-                    extra_cycle = (
-                        (float(wait_s) if force else max(float(wait_s), float(guard["off_to_on_min_s"])))
-                        if act == "cycle"
-                        else 0.0
-                    )
+                    extra_cycle = max(float(wait_s), float(guard["off_to_on_min_s"])) if act == "cycle" else 0.0
                     eta_val = now + need_wait + extra_cycle
                     if not self._sleep_interruptible(
                         need_wait, dev_id, t("busy_cooldown"), action=act, source=source, eta_override=eta_val
@@ -1296,7 +1299,8 @@ class SwitchManager:
     ) -> dict[str, Any]:
         dev_id = dev["id"]
         endpoint = drv.endpoint_label(opts)
-        effective_wait = float(wait_s) if force else max(float(wait_s), float(guard["off_to_on_min_s"]))
+        is_mcp = _is_mcp_source(source)
+        effective_wait = float(wait_s) if (force or not is_mcp) else max(float(wait_s), float(guard["off_to_on_min_s"]))
         cycle_eta = self._now_fn() + effective_wait + 0.5
 
         with self._state_lock:

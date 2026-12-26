@@ -1,4 +1,4 @@
-# USB Switch Panel (v1.0.2)
+# USB Switch Panel (v1.0.3)
 
 [中文文档](README.zh-CN.md) | [User Guide](docs/en/help.md) | [MCP Setup Guide](docs/en/setup.md) | [Changelog](CHANGELOG.md)
 
@@ -10,7 +10,7 @@
 - **Extensible Hardware Driver Layer (`src/drivers/`)**: Protocol-agnostic `SwitchDriver` abstraction. Ships with hardened `serial_ch340_4b` (9600 8N1 4-byte frame, zero `FlushFileBuffers`, isolated short-lived worker process with 5-second hard wall-clock timeout and PID create-time verification against OS PID reuse) plus an offline `mock` driver for CI and tests.
 - **Built-in Streamable HTTP MCP Server**: Can be toggled on or off in Settings; listens strictly on `127.0.0.1:23380` (configurable) with `Host` / `Origin` / `Content-Type` / 1 MiB body security guards, optional Bearer Token authentication stored separately in `mcp.token`, `/healthz` endpoint, and 7 switch tools (`switch_get_policy`, `switch_list_devices`, `switch_status`, `switch_on`, `switch_off`, `switch_toggle`, `switch_cycle`).
 - **VM SSH Reverse Tunneling**: Powered by `template.tunnel_kit`, forwards the local MCP server to Linux VMs (default `127.0.0.1:22380`) with three-tier health probing, exponential backoff recovery, and exact argument-level bounded process stop.
-- **Switch Safety Guards**: Non-blocking per-resource locking (concurrent writes fail fast with `BUSY`, while reads return safe cached snapshots), 2-second external status cache coalescing, 5-second minimum interval, 10-second minimum off-to-on interval, 20 ops / 10-minute sliding-window rate limit (with dual-quota pre-check before `switch_cycle`), persistent `switch_state.json`, and one-click restore defaults in Settings.
+- **MCP-Only Safety Guards & Concurrency Lock**: Non-blocking per-resource locking (concurrent writes fail fast with `BUSY`, while reads return safe cached snapshots), plus MCP-only 2-second status cache coalescing, 5-second minimum interval, 10-second minimum off-to-on interval, 20 ops / 10-minute sliding-window rate limit (with dual-quota pre-check before `switch_cycle`), persistent `switch_state.json`, and one-click restore defaults in Settings. Manual desktop panel and tray actions are exempt from rate/interval limits and never consume MCP quota.
 - **Complete Tray Tooling**: Single-instance silent handoff, Windows startup toggle, built-in dual-tab Help window (User Guide + MCP & VM Tunnel Setup), bilingual UI (Chinese / English), four-layer temp-directory hygiene, crash logs under `logs/crash/`, and three-stage GitHub Releases self-update with SHA-256 verification.
 
 ## Installation & Usage

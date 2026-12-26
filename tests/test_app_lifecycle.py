@@ -444,6 +444,83 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
                 else:
                     os.environ["USB_SWITCH_PANEL_NO_ERROR_DIALOG"] = orig_env
 
+    def test_ui_action_and_probe_log_results_and_set_panel_notice(self) -> None:
+        import main as app_main
+
+        with _cleanup.scratch("ui-action-probe-log") as td:
+            root_dir = Path(td)
+            logs: list[str] = []
+            posted: list[object] = []
+            app = app_main.SwitchPanelApp(
+                log=lambda *parts: logs.append(" ".join(str(p) for p in parts)),
+                open_log_dir=lambda: None,
+                start_minimized=True,
+                config_path=root_dir / "config.json",
+                state_path=root_dir / "state.json",
+                token_path=root_dir / "mcp.token",
+                runtime_path=root_dir / "runtime.json",
+            )
+            app._panel_win = object()  # 标记面板已存在以验证 ui_post 调度重绘
+            app.ui_post = lambda fn: posted.append(fn)  # type: ignore[method-assign]
+
+            # 1. 手动执行成功 -> 记结构化成功日志，不残留错误提示
+            app.manager.execute = lambda act, **_kw: {  # type: ignore[method-assign]
+                "ok": True,
+                "state": "off",
+                "endpoint": "MOCK-7",
+                "raw_tx": "A0 01 02 A3",
+                "raw_rx": "A0 01 00 A1",
+            }
+            r_ok = app._execute_ui_action("off", source="gui")
+            self.assertTrue(r_ok["ok"])
+            self.assertEqual(app._panel_notice, "")
+            self.assertTrue(any("action off (gui): ok state=off endpoint=MOCK-7" in ln for ln in logs), logs)
+
+            # 2. 手动执行失败（如 IO_STUCK）-> 记失败日志 + 面板 notice 立即显示错误原因并投递重绘
+            posted.clear()
+            app.manager.execute = lambda act, **_kw: {  # type: ignore[method-assign]
+                "ok": False,
+                "error_code": "IO_STUCK",
+                "endpoint": "MOCK-7",
+                "error": "前一次串口子进程仍在内核态未退出",
+            }
+            r_fail = app._execute_ui_action("on", source="gui")
+            self.assertFalse(r_fail["ok"])
+            self.assertIn("内核态未退出", app._panel_notice)
+            self.assertEqual(app._panel_notice_level, "error")
+            self.assertGreaterEqual(len(posted), 2)
+            self.assertTrue(any("action on (gui): failed code=IO_STUCK" in ln for ln in logs), logs)
+
+            # 3. 主动探测成功 -> 记探测成功日志 + 面板 notice 显示已绑定端口与状态并投递重绘
+            i18n.init("zh")
+            posted.clear()
+            app.manager.probe_serial_ports = lambda source="gui": {  # type: ignore[method-assign]
+                "ok": True,
+                "port": "MOCK-7",
+                "state": "on",
+                "raw_rx": "A0 01 01 A2",
+            }
+            p_ok = app._execute_ui_probe(source="gui")
+            self.assertTrue(p_ok["ok"])
+            self.assertIn("MOCK-7", app._panel_notice)
+            self.assertIn("已开启", app._panel_notice)
+            self.assertEqual(app._panel_notice_level, "info")
+            self.assertGreaterEqual(len(posted), 2)
+            self.assertTrue(any("probe (gui): ok port=MOCK-7 state=on" in ln for ln in logs), logs)
+
+            # 4. 主动探测失败 -> 记失败日志 + 面板 notice 显示失败原因
+            posted.clear()
+            app.manager.probe_serial_ports = lambda source="tray": {  # type: ignore[method-assign]
+                "ok": False,
+                "error_code": "NO_RESPONSE",
+                "error": "探测完成（MOCK-7），未检测到开关应答",
+            }
+            p_fail = app._execute_ui_probe(source="tray")
+            self.assertFalse(p_fail["ok"])
+            self.assertIn("未检测到开关应答", app._panel_notice)
+            self.assertEqual(app._panel_notice_level, "error")
+            self.assertTrue(any("probe (tray): failed code=NO_RESPONSE" in ln for ln in logs), logs)
+
 
 if __name__ == "__main__":
     unittest.main()

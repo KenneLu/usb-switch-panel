@@ -684,6 +684,10 @@ class SwitchPanelApp:
         self._panel_photo: Any = None
         self._panel_hover: str | None = None
         self._panel_scale: float = get_system_dpi_scale()
+        self._panel_notice: str = ""
+        self._panel_notice_level: str = "info"
+        self._panel_notice_until: float = 0.0
+        self._panel_notice_seq: int = 0
         self._port_menu_win: Any = None
         self._port_menu_anchor: tuple[int, int] | None = None
         self._settings_win: Any = None
@@ -944,6 +948,11 @@ class SwitchPanelApp:
         drv_key = f"driver_{snap.get('driver', 'serial_ch340_4b')}"
         drv_name = t(drv_key) if drv_key in i18n.TABLES.get(i18n.current_lang(), {}) else str(snap.get("driver", ""))
         msg = snap.get("busy_detail") if snap.get("busy") else (snap.get("error_message") or "")
+        now_m = time.monotonic()
+        notice = self._panel_notice if (self._panel_notice and now_m < self._panel_notice_until) else ""
+        if not notice and self._panel_notice:
+            self._panel_notice = ""
+            self._panel_notice_until = 0.0
         img = panel_render.render_panel(
             status=str(snap.get("status", "unknown")),
             port=str(snap.get("endpoint") or ""),
@@ -953,9 +962,13 @@ class SwitchPanelApp:
             last_cmd=str(snap.get("last_cmd") or "—"),
             last_source=str(snap.get("last_source") or ""),
             cooldown_s=float(snap.get("cooldown_remaining_s") or 0.0),
+            ops_used=int(snap.get("ops_in_window") or 0),
+            max_ops=int(snap.get("max_ops_in_window") or 0),
             mcp_info=self.mcp_server.status_snapshot(),
             tunnel_info=self.tunnel_manager.summary(),
             message=msg,
+            notice=notice,
+            notice_level=self._panel_notice_level,
             busy=bool(snap.get("busy", False)),
             hover=self._panel_hover,
             scale=self._panel_scale,
@@ -1246,21 +1259,90 @@ class SwitchPanelApp:
             self._help_win.close()
             self._open_help(cur_tab)
 
+    def _apply_panel_notice_ui(self, text: str, duration_s: float, level: str) -> None:
+        self._panel_notice_seq += 1
+        seq = self._panel_notice_seq
+        self._panel_notice = str(text or "").strip()
+        self._panel_notice_level = level
+        self._panel_notice_until = (time.monotonic() + max(0.0, float(duration_s))) if self._panel_notice else 0.0
+        self._render_panel_only()
+        if self._panel_notice and duration_s > 0.0 and self._panel_win is not None:
+            try:
+                if self._panel_win.winfo_exists():
+                    delay_ms = max(100, int(round(duration_s * 1000)))
+                    self._panel_win.after(delay_ms, lambda s=seq: self._expire_panel_notice_ui(s))
+            except Exception:
+                pass
+
+    def _expire_panel_notice_ui(self, seq: int) -> None:
+        if seq != self._panel_notice_seq:
+            return
+        self._panel_notice = ""
+        self._panel_notice_until = 0.0
+        self._render_panel_only()
+
+    def _set_panel_notice(self, text: str, *, duration_s: float = 5.0, level: str = "info") -> None:
+        cleaned = str(text or "").strip()
+        self._panel_notice = cleaned
+        self._panel_notice_level = level
+        self._panel_notice_until = (time.monotonic() + max(0.0, float(duration_s))) if cleaned else 0.0
+        if self._panel_win is not None:
+            self.ui_post(lambda txt=cleaned, dur=duration_s, lvl=level: self._apply_panel_notice_ui(txt, dur, lvl))
+
+    def _clear_panel_notice(self) -> None:
+        self._panel_notice = ""
+        self._panel_notice_until = 0.0
+        if self._panel_win is not None:
+            self.ui_post(lambda: self._apply_panel_notice_ui("", 0.0, "info"))
+
+    def _execute_ui_action(self, action: str, *, source: str = "gui", wait_s: float = 12.0) -> dict[str, Any]:
+        self._clear_panel_notice()
+        res = self.manager.execute(action, auto_wait=True, wait_s=wait_s, source=source)
+        if res.get("ok"):
+            self.log(
+                f"action {action} ({source}): ok state={res.get('state', '')} "
+                f"endpoint={res.get('endpoint', '')} cmd={res.get('raw_tx', '')} rx={res.get('raw_rx', '')}"
+            )
+        else:
+            code = str(res.get("error_code") or "ERROR")
+            err = str(res.get("error") or code)
+            self.log(
+                f"action {action} ({source}): failed code={code} endpoint={res.get('endpoint', '')} error={err}"
+            )
+            self._set_panel_notice(err, duration_s=6.0, level="error")
+        return res
+
+    def _execute_ui_probe(self, *, source: str = "gui") -> dict[str, Any]:
+        self._clear_panel_notice()
+        res = self.manager.probe_serial_ports(source=source)
+        if res.get("ok"):
+            port = str(res.get("port") or "")
+            state = str(res.get("state") or "unknown")
+            self.log(f"probe ({source}): ok port={port} state={state} rx={res.get('raw_rx', '')}")
+            state_label = t(f"status_{state}") if state in ("on", "off") else state
+            self._set_panel_notice(t("msg_probe_found", port=port, state=state_label), duration_s=5.0, level="info")
+        else:
+            code = str(res.get("error_code") or "ERROR")
+            err = str(res.get("error") or code)
+            self.log(f"probe ({source}): failed code={code} error={err}")
+            self._set_panel_notice(err, duration_s=6.0, level="error")
+        return res
+
     def _dispatch_action(self, action: str, *, source: str = "gui", wait_s: float = 12.0) -> None:
         if self.manager.get_snapshot().get("busy"):
             return
 
         def _work() -> None:
-            self.manager.execute(action, auto_wait=True, wait_s=wait_s, source=source)
+            self._execute_ui_action(action, source=source, wait_s=wait_s)
 
         threading.Thread(target=_work, name=f"switch-{action}", daemon=True).start()
 
-    def _dispatch_probe(self) -> None:
+    def _dispatch_probe(self, *, source: str = "gui") -> None:
         if self.manager.get_snapshot().get("busy"):
             return
 
         def _work() -> None:
-            self.manager.probe_serial_ports(source="gui")
+            self._execute_ui_probe(source=source)
 
         threading.Thread(target=_work, name="switch-probe", daemon=True).start()
 
@@ -1513,7 +1595,7 @@ class SwitchPanelApp:
             pystray.MenuItem(t("menu_off"), lambda _i, _m: self._dispatch_action("off", source="tray"), enabled=_not_busy),
             pystray.MenuItem(t("menu_cycle"), lambda _i, _m: self._dispatch_action("cycle", source="tray", wait_s=12.0), enabled=_not_busy),
             pystray.MenuItem(t("menu_refresh"), lambda _i, _m: self._dispatch_action("status", source="tray"), enabled=_not_busy),
-            pystray.MenuItem(t("menu_probe"), lambda _i, _m: self._dispatch_probe(), enabled=_not_busy),
+            pystray.MenuItem(t("menu_probe"), lambda _i, _m: self._dispatch_probe(source="tray"), enabled=_not_busy),
         )
 
         lang_menu = pystray.Menu(

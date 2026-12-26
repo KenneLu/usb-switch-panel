@@ -2,6 +2,16 @@
 
 All notable changes to `usb-switch-panel` are documented in this file.
 
+## [1.0.3] - 2026-12-26
+
+### Changed
+- Scoped all interval, sliding-window rate, and status-cache guards (`min_interval_s`, `off_to_on_min_s`, `max_ops_in_window`, `status_cache_ttl_s`) strictly to external MCP calls (`mcp` / `mcp:*`): manual desktop panel and tray menu clicks execute immediately with zero cooldown wait, zero rate-limit blocking, and zero MCP quota consumption (while preserving active hardware concurrency lock `BUSY` and `IO_STUCK` safety).
+- Declared `"scope": "mcp_only"` and `"manual_ui_exempt": true` in `switch_get_policy` / `usb-switch://config/policy`, prefixed all Settings guard labels with `MCP`, added an inline scope note in **Settings -> Switches & Drivers**, and updated bilingual Help/Setup documentation.
+- Updated the control panel's guard status row (`Source / MCP Guard`) to display `MCP full X/Y` in orange when the MCP sliding window is exhausted instead of misleadingly showing green `Ready`.
+
+### Fixed
+- Eliminated silent UI action failures and feedback-free active probing: panel and tray actions now log structured execution results to `usb-switch-panel.log` and show immediate timed status notices on the control panel (red error feedback on failures, cyan binding confirmation after Active Probe).
+
 ## [1.0.2] - 2026-12-26
 
 ### Added

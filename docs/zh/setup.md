@@ -80,5 +80,5 @@ curl -sf http://127.0.0.1:22380/healthz
 
 - **仅限本机回环**：服务固定监听 `127.0.0.1`，不向局域网暴露，并强制校验 `Host` 与 `Origin` 请求头。
 - **可选身份校验**：若需要区分本机调用方权限，可在设置页启用 Bearer Token 认证并随时轮换 Token。
-- **并发与 `force` 使用规范**：同一开关同时只允许一个写操作，遇忙会立即返回 `error_code="BUSY"` 与预计剩余秒数；写忙期间普通 `switch_status` 自动返回安全缓存快照。`force=true` 仅限人工明确授权应急覆盖，**严禁 AI 在遇到 `RATE_LIMITED`、`COOLDOWN_ACTIVE` 或 `BUSY` 时自动加 `force=true` 重试**，且 `force=true` 永不绕过活跃硬件锁 `BUSY`。
+- **仅限 MCP 护栏与并发规范**：间隔、10 分钟 20 次上限与 2 秒状态缓存仅约束 MCP 调用（面板与托盘手动操作不受限且不消耗 MCP 配额）。同一开关同时只允许一个写操作，遇忙会立即返回 `error_code="BUSY"` 与预计剩余秒数；写忙期间普通 `switch_status` 自动返回安全缓存快照。`force=true` 仅限人工明确授权应急覆盖，**严禁 AI 在遇到 `RATE_LIMITED`、`COOLDOWN_ACTIVE` 或 `BUSY` 时自动加 `force=true` 重试**，且 `force=true` 永不绕过活跃硬件锁 `BUSY`。
 - **独立超时隔离**：串口通信在独立子进程中受 5 秒超时保护；若适配器阻塞，MCP 请求会明确返回 `IO_TIMEOUT` 或 `IO_STUCK` 错误码，不会导致服务无响应。

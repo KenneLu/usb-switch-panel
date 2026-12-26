@@ -193,6 +193,8 @@ class TestMcpHttpServer(unittest.TestCase):
                 pol_data = pol_res["structuredContent"]
                 self.assertTrue(pol_data["ok"])
                 self.assertIn("policy", pol_data)
+                self.assertEqual(pol_data["policy"]["scope"], "mcp_only")
+                self.assertTrue(pol_data["policy"]["manual_ui_exempt"])
                 self.assertEqual(pol_data["policy"]["cycle_quota_cost"], 2)
                 self.assertIn("BUSY", pol_data["policy"]["error_codes"])
                 self.assertEqual(pol_data["devices"][0]["device_id"], "dev1")

@@ -17,7 +17,7 @@ The application opens the serial port only during an explicit action or incoming
 ### Control Panel
 
 - **Header**: Displays the active switch name on the left, with port and state badges on the right; the indicator lamp mirrors the live state color.
-- **Status Rows**: Shows the active driver and port, built-in MCP server address, connected VM tunnels, latest sent command and hardware reply, plus the last action source and cooldown state.
+- **Status Rows**: Shows the active driver and port, built-in MCP server address, connected VM tunnels, latest sent command and hardware reply, plus the last action source and MCP guard status (cooldown or quota state).
 - **Controls**: **ON**, **OFF**, and **Refresh** perform immediate switch actions; the lower buttons provide port selection, active probing, **Help**, and **Settings**.
 
 ### Tray Icon Colors and Window Behavior
@@ -31,17 +31,17 @@ The application opens the serial port only during an explicit action or incoming
 
 Closing the control panel hides it to the system tray rather than exiting the app. To exit completely, choose **Quit** from the tray menu or run `usb-switch-panel.exe --quit`.
 
-## 3. Safety Intervals and Rate Limits
+## 3. MCP Safety Intervals and Rate Limits
 
-To prevent accidental rapid toggling or runaway automation loops, each switch enforces four configurable guards under **Settings -> Switches & Drivers**:
+To prevent runaway automation scripts or AI agents from toggling a switch too rapidly, each switch enforces four configurable guards for **external MCP calls** under **Settings -> Switches & Drivers**:
 
-- **Min Interval (default 5 s)**: Minimum time between any two consecutive switch changes.
-- **Min Off-to-On Interval (default 10 s)**: Minimum wait after turning the switch OFF before turning it ON again; off-then-on cycles also honor this lower bound.
-- **Max Ops / 10 min (default 20)**: Maximum switch changes allowed in a rolling 10-minute window. Off-then-on cycles pre-check for 2 available slots before sending OFF so the switch is never left turned off due to quota exhaustion.
-- **Status Cache TTL (default 2 s)**: External high-frequency status queries reuse a recent healthy hardware read within 2 seconds instead of repeatedly opening the serial port; clicking **Refresh** in the panel or tray always queries hardware directly.
-- **Concurrent Write Protection**: Only one write action can run on a switch at a time. A second concurrent write is rejected immediately with a busy status and estimated remaining time rather than queueing indefinitely.
+- **MCP Min Interval (default 5 s)**: Minimum time between any two consecutive MCP write actions.
+- **MCP Off-to-On Interval (default 10 s)**: Minimum wait after an MCP OFF action before an MCP ON action can run; MCP off-then-on cycles also honor this lower bound.
+- **MCP Max Ops / 10 min (default 20)**: Maximum MCP switch changes allowed in a rolling 10-minute window. MCP off-then-on cycles pre-check for 2 available slots before sending OFF so the switch is never left turned off due to quota exhaustion.
+- **MCP Status Cache TTL (default 2 s)**: High-frequency MCP status queries reuse a recent healthy hardware read within 2 seconds instead of repeatedly opening the serial port.
+- **Concurrent Operation Protection**: Only one hardware action can run on a switch at a time. A second concurrent write is rejected immediately with a busy status and estimated remaining time rather than queueing indefinitely.
 
-Read-only status queries are exempt from write rate limits. Guard timestamps persist in `switch_state.json` across restarts.
+**Important**: These interval, rate-limit, and cache rules apply **only to MCP calls**. Manual actions from the desktop control panel or system tray menu (ON, OFF, Cycle, Refresh, Active Probe) are never throttled, execute immediately, and never consume MCP quota. Read-only status queries are also exempt from write rate limits. MCP guard timestamps persist in `switch_state.json` across restarts.
 
 If you ever lose track of safe values, click **Restore Defaults** under **Settings -> Switches & Drivers** (keeps the switch name and COM port) or **Reset to Defaults…** under **Settings -> General & Update** to restore recommended factory settings.
 

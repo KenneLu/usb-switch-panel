@@ -136,11 +136,11 @@ class TestSwitchManager(unittest.TestCase):
                 now_fn=lambda: clock[0],
                 sleep_fn=fake_sleep,
             )
-            # 先执行 4 次写操作（剩余仅 1 次配额）
+            # 先执行 4 次 MCP 写操作（剩余仅 1 次配额）
             for i in range(4):
                 clock[0] += 15.0
                 act = "off" if i % 2 == 0 else "on"
-                self.assertTrue(mgr.execute(act, source="gui")["ok"])
+                self.assertTrue(mgr.execute(act, source="mcp")["ok"])
 
             # 第 5 次发起 cycle（需要 2 次配额）：必须在发 off 前直接拒绝！
             clock[0] += 15.0
@@ -171,7 +171,7 @@ class TestSwitchManager(unittest.TestCase):
                 now_fn=lambda: clock[0],
                 sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
             )
-            self.assertTrue(mgr1.execute("off", source="gui")["ok"])
+            self.assertTrue(mgr1.execute("off", source="mcp")["ok"])
 
             # 模拟重启：新建 SwitchManager 实例加载同一 switch_state.json
             clock[0] += 3.0
@@ -368,14 +368,14 @@ class TestSwitchManager(unittest.TestCase):
                 driver_resolver=lambda _k: drv,
                 now_fn=lambda: clock[0],
             )
-            self.assertTrue(mgr.execute("off", source="gui")["ok"])
+            self.assertTrue(mgr.execute("off", source="mcp")["ok"])
             clock[0] += 2.0
             r_cd = mgr.execute("on", auto_wait=False, source="mcp")
             self.assertEqual(r_cd["error_code"], "COOLDOWN_ACTIVE")
             self.assertAlmostEqual(r_cd["retry_after_s"], 8.0, places=1)
 
             clock[0] += 15.0
-            self.assertTrue(mgr.execute("on", source="gui")["ok"])
+            self.assertTrue(mgr.execute("on", source="mcp")["ok"])
             # 已用 2/3 配额 -> cycle 需要 2 个槽位，必须报 RATE_LIMITED 且给出 next_slot_in_s
             clock[0] += 15.0
             r_rl = mgr.execute("cycle", source="mcp")
@@ -451,10 +451,10 @@ class TestSwitchManager(unittest.TestCase):
                 driver_resolver=lambda _k: drv,
                 now_fn=lambda: clock[0],
             )
-            self.assertTrue(mgr.execute("off", source="gui")["ok"])
+            self.assertTrue(mgr.execute("off", source="mcp")["ok"])
             clock[0] += 2.0
             # force=True 强制开启后，当前 status="on"，但距 last_off 仅过 2s（仍小于 off_to_on_min_s=10s）
-            self.assertTrue(mgr.execute("on", force=True, source="gui")["ok"])
+            self.assertTrue(mgr.execute("on", force=True, source="mcp")["ok"])
             clock[0] += 1.0  # 距 last_off 过 3s -> 剩余 7.0s
 
             live = mgr.get_policy_info()["devices"][0]["live"]
@@ -467,6 +467,73 @@ class TestSwitchManager(unittest.TestCase):
             self.assertFalse(r_cd["ok"])
             self.assertEqual(r_cd["error_code"], "COOLDOWN_ACTIVE")
             self.assertAlmostEqual(r_cd["retry_after_s"], live["off_to_on_remaining_s"], places=1)
+
+    def test_gui_and_tray_manual_actions_bypass_all_mcp_guards_and_never_consume_quota(self) -> None:
+        drv = MockSwitchDriver()
+        clock = [10000.0]
+        slept: list[float] = []
+
+        def _fake_sleep(sec: float) -> None:
+            slept.append(sec)
+            clock[0] += sec
+
+        with _cleanup.scratch("mgr-manual-exempt") as td:
+            mgr = SwitchManager(
+                self._make_mock_config(
+                    min_interval_s=5.0,
+                    off_to_on_min_s=10.0,
+                    window_s=600.0,
+                    max_ops_in_window=3,
+                    status_cache_ttl_s=2.0,
+                ),
+                state_path=Path(td) / "state.json",
+                driver_resolver=lambda _k: drv,
+                now_fn=lambda: clock[0],
+                sleep_fn=_fake_sleep,
+            )
+            # 1. GUI / 托盘连续快速执行 6 次切换（远超 max_ops_in_window=3 且间隔 0s）-> 全部立即成功、0 等待、0 污染 MCP 配额
+            for idx in range(6):
+                act = "off" if idx % 2 == 0 else "on"
+                src = "gui" if idx % 2 == 0 else "tray"
+                res = mgr.execute(act, auto_wait=False, source=src)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["waited_s"], 0.0)
+            self.assertEqual(slept, [])
+
+            # 2. 托盘手动 cycle(wait_s=1.0) 不受 off_to_on_min_s=10.0 钳制，也不消耗 MCP 配额
+            r_cyc = mgr.execute("cycle", wait_s=1.0, source="tray")
+            self.assertTrue(r_cyc["ok"], r_cyc)
+            self.assertEqual(r_cyc["wait_s"], 1.0)
+            self.assertAlmostEqual(sum(slept), 1.0, places=2)
+
+            st = mgr._device_states["main"]
+            self.assertEqual(st["history_ts"], [])
+            self.assertEqual(st["last_op_ts"], 0.0)
+            self.assertEqual(st["last_off_ts"], 0.0)
+            live0 = mgr.get_policy_info()["devices"][0]["live"]
+            self.assertEqual(live0["ops_used_in_window"], 0)
+            self.assertEqual(live0["ops_remaining_in_window"], 3)
+            self.assertEqual(live0["cooldown_remaining_s"], 0.0)
+
+            # 3. 紧接着发起 MCP 写操作立即通过且只占 1/3 配额；填满 3/3 后 MCP 被拒，但 GUI/托盘仍立即可执行
+            r_m1 = mgr.execute("off", auto_wait=False, source="mcp:bot")
+            self.assertTrue(r_m1["ok"])
+            clock[0] += 15.0
+            self.assertTrue(mgr.execute("on", auto_wait=False, source="mcp:bot")["ok"])
+            clock[0] += 15.0
+            self.assertTrue(mgr.execute("off", auto_wait=False, source="mcp:bot")["ok"])
+            clock[0] += 15.0
+
+            r_m_deny = mgr.execute("on", auto_wait=False, source="mcp:bot")
+            self.assertFalse(r_m_deny["ok"])
+            self.assertEqual(r_m_deny["error_code"], "RATE_LIMITED")
+            self.assertIn("MCP", r_m_deny["error"])
+
+            # 即使 MCP 配额已满，面板与托盘手动操作依然零拦截立即生效
+            r_gui_ok = mgr.execute("on", auto_wait=False, source="gui")
+            self.assertTrue(r_gui_ok["ok"], r_gui_ok)
+            r_tray_ok = mgr.execute("off", auto_wait=False, source="tray")
+            self.assertTrue(r_tray_ok["ok"], r_tray_ok)
 
     def test_reset_helpers_and_default_max_ops_20(self) -> None:
         self.assertEqual(DEFAULT_DEVICE_GUARD["max_ops_in_window"], 20)

@@ -152,9 +152,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "switch_get_policy",
             "description": (
-                "Read-only tool returning tool config, concurrency policy, rate limits, cooldowns, "
-                "status cache TTL, cycle rules, and live quota for managed USB switches. "
-                "Call this first before writing to understand limits and avoid unnecessary retries."
+                "Read-only tool returning tool config, MCP-only concurrency policy, rate limits, cooldowns, "
+                "status cache TTL (manual panel and tray actions are exempt), cycle rules, and live MCP quota "
+                "for managed USB switches. Call this first before writing to understand limits and avoid unnecessary retries."
             ),
             "inputSchema": {
                 "type": "object",
@@ -549,6 +549,8 @@ class McpHttpServer:
                 "any_online": bool(raw_tun.get("any_online", False)),
             },
             "policy": {
+                "scope": "mcp_only",
+                "manual_ui_exempt": True,
                 "status_cache_ttl_s_default": DEFAULT_STATUS_CACHE_TTL_S,
                 "busy_reject_concurrent": True,
                 "busy_status_returns_cached": True,

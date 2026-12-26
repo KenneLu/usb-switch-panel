@@ -131,6 +131,42 @@ class TestPanelAndUi(unittest.TestCase):
             ImageDraw.ImageDraw.text = orig_text
         self.assertEqual(offending, [], f"Chinese text routed to monospace font: {offending}")
 
+    def test_panel_shows_mcp_quota_full_and_notice_text(self) -> None:
+        from template.i18n import i18n
+
+        orig_text = ImageDraw.ImageDraw.text
+        for lang, expect_row, expect_full, forbid_ready in (
+            ("zh", "来源 / MCP 护栏", "MCP 配额满 20/20", "MCP 就绪"),
+            ("en", "Source / MCP Guard", "MCP full 20/20", "MCP ready"),
+        ):
+            i18n.init(lang)
+            drawn: list[str] = []
+
+            def _capture(draw_self, xy, text, *args, **kwargs):
+                drawn.append(str(text))
+                return orig_text(draw_self, xy, text, *args, **kwargs)
+
+            ImageDraw.ImageDraw.text = _capture
+            try:
+                panel_render.render_panel(
+                    status="on",
+                    port="MOCK-1",
+                    last_source="mcp:bot",
+                    cooldown_s=0.0,
+                    ops_used=20,
+                    max_ops=20,
+                    notice="探测完成：已绑定 MOCK-1（已开启）",
+                    notice_level="info",
+                    scale=1.0,
+                )
+            finally:
+                ImageDraw.ImageDraw.text = orig_text
+
+            self.assertIn(expect_row, drawn)
+            self.assertIn(expect_full, drawn)
+            self.assertNotIn(forbid_ready, drawn)
+            self.assertTrue(any("MOCK-1" in s and "探测完成" in s for s in drawn), drawn)
+
     def test_settings_ui_no_direct_win_after_and_apply_mcp_restarts_before_saving(self) -> None:
         import tkinter as tk
         from settings_ui import SettingsWindow
