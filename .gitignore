@@ -1,0 +1,41 @@
+# Generated .ico binaries are never committed (git ls-files '*.ico' must stay empty).
+/*.ico
+/src/*.ico
+
+# Build output and staging
+/.cache/
+/build/
+/dist/
+/out/
+/release/
+
+# PyInstaller leftovers
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local runtime configuration & secrets
+/config.json
+/config.json.bak-*
+/src/config.json
+/src/config.json.bak-*
+/.env
+/.env.*
+mcp.token
+runtime.json
+switch_state.json
+
+# Logs
+/log/
+/logs/
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
