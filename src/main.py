@@ -1,0 +1,1437 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""USB 开关面板主入口：托盘常驻单主控制中枢 + Streamable HTTP MCP + VM 反向隧道。"""
+from __future__ import annotations
+
+import sys
+
+# 独立串口 I/O 子进程必须在任何 GUI / PIL / pystray / template.* 导入之前拦截：
+# 杜绝顶层导入开销、stdout 杂音污染与 temp_kit atexit 副作用，兼顾 PyInstaller 冻结态自调用。
+if "--_serial-io-worker" in sys.argv:
+    from drivers.serial_ch340 import run_io_worker_argv
+
+    raise SystemExit(run_io_worker_argv(sys.argv[1:]))
+
+import ctypes
+import json
+import os
+import queue
+import threading
+import time
+import traceback
+import urllib.request
+from ctypes import wintypes
+from pathlib import Path
+from typing import Any, Callable
+
+from template import config_kit, log_kit, temp_kit, update_ui
+from template.appconfig import APP_ID, APP_NAME, EXE_NAME, VERSION
+from template.autostart import autostart
+from template.i18n import i18n
+from template.i18n import t
+from template.icons import icons as icon_builder
+from template.paths import (
+    APP_DIR,
+    CONFIG_PATH,
+    LOG_DIR,
+    RUN_DIR,
+    UPDATE_DIR,
+    USER_DATA_DIR,
+    hold_exe_delete_guard,
+    seed_config,
+)
+from template.tray_icons import tray_icons
+from template.tray_kit import (
+    MenuSignature,
+    acquire_single_instance,
+    clear_stale_show_request,
+    confirm_quit_dialog,
+    consume_show_request,
+    make_quit_request_path,
+    make_show_request_path,
+    menu_is_open,
+    mutex_name_is_valid,
+    request_show_existing,
+    single_instance_free,
+)
+from template.update_helper import update_helper
+
+from drivers import get_driver, list_drivers
+from mcp_http_server import McpHttpServer, TokenStore
+from switch_manager import (
+    DEFAULT_CONFIG,
+    DEFAULT_MCP_PORT,
+    FORBIDDEN_CONFIG_KEYS,
+    SwitchManager,
+    load_app_config,
+    normalize_config,
+    save_app_config,
+)
+from tunnel_manager import PROBE_INTERVAL_CHOICES, TunnelManager
+
+DIAG_LOG_DIR = RUN_DIR / "log"
+QUIT_REQUEST_PATH = make_quit_request_path(USER_DATA_DIR)
+SHOW_REQUEST_PATH = make_show_request_path(USER_DATA_DIR)
+STATE_PATH = USER_DATA_DIR / "switch_state.json"
+TOKEN_PATH = USER_DATA_DIR / "mcp.token"
+RUNTIME_PATH = USER_DATA_DIR / "runtime.json"
+BACKUP_DIR = USER_DATA_DIR / "_backup"
+
+SINGLE_INSTANCE_NAME = f"Local\\{APP_ID}-single-instance"
+SHUTDOWN_FORCE_TIMEOUT = 8.0
+
+_ICON_HANDLE_CACHE: dict[str, int] = {}
+_LOG_FN: Callable[..., None] = print
+_OPEN_LOG_DIR_FN: Callable[[], None] = lambda: None
+
+
+def utf8_diag_streams() -> None:
+    """在控制台或管道输出诊断信息时统一使用 UTF-8，无控制台冻结态自动跳过。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def enable_dpi_awareness() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def get_system_dpi_scale() -> float:
+    if os.name != "nt":
+        return 1.0
+    try:
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi and dpi > 0:
+            return max(1.0, min(2.5, float(dpi) / 96.0))
+    except Exception:
+        pass
+    return 1.0
+
+
+def set_app_user_model_id() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+
+
+def resolve_docs_dir() -> Path:
+    candidates = [
+        APP_DIR / "docs",
+        RUN_DIR / "docs",
+    ]
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.append(Path(meipass) / "docs")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return APP_DIR / "docs"
+
+
+def resolve_ico_path(taskbar: bool = True) -> Path | None:
+    name = f"{APP_ID}-taskbar.ico" if taskbar else f"{APP_ID}.ico"
+    bases = [APP_DIR, RUN_DIR]
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        bases.insert(0, Path(meipass))
+    for base in bases:
+        cand = base / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def resolve_dialog_icon() -> str | None:
+    ico = resolve_ico_path(taskbar=True)
+    if ico is not None:
+        return str(ico)
+    bases = [APP_DIR]
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        bases.insert(0, Path(meipass))
+    for base in bases:
+        cand = base / "resources" / "icons" / "default" / "48.png"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def apply_window_icon(win: Any) -> None:
+    """设置窗口与任务栏图标：修正 WM_SETICON（ICON_SMALL=0 / ICON_BIG=1）与 64 位 ctypes 类型，句柄复用防泄漏。"""
+    ico = resolve_ico_path(taskbar=True)
+    if ico is None:
+        return
+    try:
+        win.iconbitmap(default=str(ico))
+    except Exception:
+        pass
+    if os.name != "nt":
+        return
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.LoadImageW.restype = wintypes.HANDLE
+        u32.GetParent.argtypes = [wintypes.HWND]
+        u32.GetParent.restype = wintypes.HWND
+        u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.SendMessageW.restype = ctypes.c_ssize_t
+
+        image_icon = 1
+        lr_loadfromfile = 0x0010
+        wm_seticon = 0x0080
+        icon_small = 0  # 16x16 标题栏小图标
+        icon_big = 1    # 32x32 / 48x48 任务栏大图标
+
+        small_key = f"small:{ico}"
+        big_key = f"big:{ico}"
+        if small_key not in _ICON_HANDLE_CACHE:
+            h_small = u32.LoadImageW(None, str(ico), image_icon, 16, 16, lr_loadfromfile)
+            if h_small:
+                _ICON_HANDLE_CACHE[small_key] = int(h_small)
+        if big_key not in _ICON_HANDLE_CACHE:
+            h_big = u32.LoadImageW(None, str(ico), image_icon, 48, 48, lr_loadfromfile)
+            if h_big:
+                _ICON_HANDLE_CACHE[big_key] = int(h_big)
+
+        h_small = _ICON_HANDLE_CACHE.get(small_key)
+        h_big = _ICON_HANDLE_CACHE.get(big_key)
+        raw_hwnd = int(win.winfo_id())
+        handles = [raw_hwnd]
+        parent_hwnd = u32.GetParent(raw_hwnd)
+        if parent_hwnd:
+            handles.append(int(parent_hwnd))
+        for hwnd in handles:
+            if h_small:
+                u32.SendMessageW(hwnd, wm_seticon, icon_small, h_small)
+            if h_big:
+                u32.SendMessageW(hwnd, wm_seticon, icon_big, h_big)
+    except Exception:
+        pass
+
+
+def apply_dark_titlebar(win: Any) -> None:
+    if os.name != "nt":
+        return
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetParent.argtypes = [wintypes.HWND]
+        u32.GetParent.restype = wintypes.HWND
+        hwnd = u32.GetParent(int(win.winfo_id())) or int(win.winfo_id())
+        dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+        for attr in (20, 19):
+            val = ctypes.c_int(1)
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+        corner = ctypes.c_int(2)
+        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+    except Exception:
+        pass
+
+
+def tray_state_key(status: str, has_tunnel: bool) -> str:
+    base = status if status in ("on", "off", "unknown", "error", "busy") else "unknown"
+    return f"{base}_tunnel" if has_tunnel else base
+
+
+# ---------------- 无头诊断与控制入口 ----------------
+
+
+def cmd_make_icon(argv: list[str]) -> int:
+    out_dir = APP_DIR
+    if "--out-dir" in argv:
+        idx = argv.index("--out-dir")
+        if idx + 1 < len(argv):
+            out_dir = Path(argv[idx + 1]).resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        tray_ico, taskbar_ico = icon_builder.make_icons(str(out_dir))
+        states = icon_builder.make_state_icons(str(out_dir))
+        print(
+            f"icons written: tray={tray_ico}; taskbar={taskbar_ico}; "
+            f"states={{{', '.join(f'{k}:{len(v)}' for k, v in states.items())}}}"
+        )
+        return 0
+    except Exception as exc:
+        print(f"icon generation failed: {type(exc).__name__}: {exc}")
+        return 1
+
+
+def cmd_quit() -> int:
+    running = not single_instance_free(SINGLE_INSTANCE_NAME)
+    try:
+        QUIT_REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        QUIT_REQUEST_PATH.write_text(time.strftime("%Y-%m-%dT%H:%M:%S\n"), encoding="utf-8")
+    except OSError as exc:
+        print(f"cannot write quit request: {exc}")
+        return 1
+    if running:
+        print(f"{APP_ID} is running; asked it to quit")
+    else:
+        try:
+            QUIT_REQUEST_PATH.unlink()
+        except OSError:
+            pass
+        print(f"no running {APP_ID} instance found")
+    return 0
+
+
+def _write_diag_log(filename: str, text: str) -> None:
+    try:
+        DIAG_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        (DIAG_LOG_DIR / filename).write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cmd_smoke() -> int:
+    """无硬件、零副作用构建冒烟自检（严禁打开任何真实物理串口）。"""
+    checks: list[tuple[str, bool]] = []
+
+    def check(name: str, ok: Any) -> None:
+        checks.append((name, bool(ok)))
+
+    try:
+        check("version non-empty", bool(VERSION))
+        check("mutex name valid", mutex_name_is_valid(APP_ID, mutex_name=SINGLE_INSTANCE_NAME))
+        check("drivers registered", "serial_ch340_4b" in {d.driver_type for d in list_drivers(include_test=True)}
+              and "mock" in {d.driver_type for d in list_drivers(include_test=True)})
+        check("i18n min keys", all(k in i18n.TABLES.get("zh", {}) and k in i18n.TABLES.get("en", {})
+                                   for k in i18n.KEY_MIN_SET))
+        docs = resolve_docs_dir()
+        check("docs zh", (docs / "zh" / "setup.md").is_file())
+        check("docs en", (docs / "en" / "setup.md").is_file())
+
+        # 配置迁移校验
+        migrated_cfg, migrated = normalize_config({"port": "MOCK_MIGRATED"})
+        check("legacy config migrate", migrated and migrated_cfg["devices"][0]["options"]["port"] == "MOCK_MIGRATED")
+
+        # 离线仿真驱动 + 单主控制中枢 + MCP HTTP 回环测试（随机临时端口 port=0，绝不碰物理串口）
+        scratch = temp_kit.scratch_dir("smoke")
+        try:
+            mock_cfg = {
+                "active_device_id": "smoke-dev",
+                "devices": [
+                    {
+                        "id": "smoke-dev",
+                        "name": "Smoke Switch",
+                        "driver": "mock",
+                        "options": {"endpoint": "SMOKE-1", "initial_state": "off"},
+                        "guard": {"min_interval_s": 0.0, "off_to_on_min_s": 0.0, "window_s": 600.0, "max_ops_in_window": 10},
+                    }
+                ],
+            }
+            mgr = SwitchManager(mock_cfg, state_path=scratch / "state.json")
+            res_on = mgr.execute("on", source="gui")
+            check("mock switch on", res_on.get("ok") and res_on.get("state") == "on")
+
+            srv = McpHttpServer(mgr, port=0, runtime_path=scratch / "runtime.json", docs_dir=docs)
+            ok_start, _ = srv.start()
+            check("mcp http start", ok_start)
+            try:
+                snap = srv.status_snapshot()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(snap["health_url"], timeout=3.0) as resp:
+                    hdata = json.loads(resp.read().decode("utf-8"))
+                check("mcp healthz ok", hdata.get("ok") is True and hdata.get("state") == "on")
+
+                req = urllib.request.Request(
+                    snap["mcp_url"],
+                    data=json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1.0"}},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=3.0) as resp:
+                    init_data = json.loads(resp.read().decode("utf-8"))
+                check("mcp initialize ok", init_data.get("result", {}).get("protocolVersion") == "2025-03-26")
+            finally:
+                srv.stop()
+            check("runtime.json cleaned on stop", not (scratch / "runtime.json").exists())
+        finally:
+            temp_kit.rmtree_cleanup(scratch)
+
+        tray_icons.init()
+        frame = tray_icons.get("on")
+        check("tray_icons frame loaded", frame is not None and frame.size[0] > 0)
+
+        failed = [name for name, ok in checks if not ok]
+        detail = "PASS" if not failed else "FAIL missing=" + ",".join(failed)
+    except Exception as exc:
+        detail = f"FAIL {type(exc).__name__}: {exc}"
+
+    line = f"{APP_ID} smoke v{VERSION}: {detail}\n"
+    _write_diag_log("smoke.log", line)
+    print(line, end="")
+    return 0 if detail == "PASS" else 1
+
+
+def cmd_ui_check() -> int:
+    """无阻塞构建快捷控制面板与四分页设置窗口并核验全部核心控件。"""
+    import tkinter as tk
+    from PIL import ImageTk
+    import panel_render
+    from settings_ui import SettingsWindow
+
+    errors: list[str] = []
+    scratch = temp_kit.scratch_dir("uicheck")
+    root = None
+    try:
+        i18n.init("zh")
+        mgr = SwitchManager(DEFAULT_CONFIG, state_path=scratch / "state.json")
+        token_store = TokenStore(scratch / "mcp.token")
+        srv = McpHttpServer(mgr, port=0, token_store=token_store, docs_dir=resolve_docs_dir())
+        tunnels = TunnelManager(local_port_getter=lambda: DEFAULT_MCP_PORT)
+
+        root = tk.Tk()
+        root.withdraw()
+
+        # 1. 验证控制面板渲染与多 DPI 缩放
+        for sc in (1.0, 1.5):
+            img = panel_render.render_panel(
+                status="on",
+                port="MOCK",
+                last_cmd="A0 01 03 A4",
+                last_rx="A0 01 01 A2",
+                last_source="mcp:ui-check",
+                mcp_info={"running": True, "port": DEFAULT_MCP_PORT},
+                tunnel_info={"online": 1, "total": 1},
+                manual_lock=False,
+                scale=sc,
+            )
+            ph = ImageTk.PhotoImage(img, master=root)
+            if ph.width() <= 0 or ph.height() <= 0:
+                errors.append(f"panel image empty at scale={sc}")
+
+        # 2. 验证四分页设置窗口完整构建与逐页切换
+        sw = SettingsWindow(
+            root,
+            manager=mgr,
+            mcp_server=srv,
+            tunnel_manager=tunnels,
+            token_store=token_store,
+            autostart_api=autostart,
+            docs_dir=resolve_docs_dir(),
+            on_config_saved=lambda _c: None,
+            on_language_changed=lambda _l: None,
+            on_check_update=lambda: None,
+            on_download_update=lambda: None,
+            on_open_logs=lambda: None,
+        )
+        root.update_idletasks()
+        errors.extend(sw.verify_widgets())
+        sw.close()
+        root.destroy()
+        root = None
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        temp_kit.rmtree_cleanup(scratch)
+
+    detail = "PASS" if not errors else "FAIL " + "; ".join(errors[:5])
+    line = f"{APP_ID} ui-check v{VERSION}: {detail}\n"
+    _write_diag_log("ui-check.log", line)
+    print(line, end="")
+    return 0 if not errors else 1
+
+
+def cmd_release_check() -> int:
+    """打包产物发布前自检：冻结态、出厂干净配置、全套状态帧、菜单构建、双语接入文档。"""
+    import pystray
+
+    checks: list[tuple[str, bool]] = []
+
+    def check(name: str, ok: Any) -> None:
+        checks.append((name, bool(ok)))
+
+    try:
+        check("frozen", bool(getattr(sys, "frozen", False)))
+        check("app_dir == exe dir", Path(sys.executable).resolve().parent == APP_DIR.resolve())
+        check("config exists", CONFIG_PATH.is_file())
+        cfg = load_app_config(CONFIG_PATH)
+        ports = [str((d.get("options") or {}).get("port") or "").strip() for d in cfg.get("devices") or []]
+        check("no local serial port", all(p == "" for p in ports))
+        check("no personal targets", not (cfg.get("targets") or []))
+        check("no auth_enabled in factory", not bool((cfg.get("mcp") or {}).get("auth_enabled", False)))
+        check("icon asset", resolve_ico_path(taskbar=True) is not None)
+
+        tray_icons.init()
+        for key in ("default", "on", "off", "unknown", "error", "busy", "on_tunnel"):
+            im = tray_icons.get(key)
+            check(f"state frame {key}", im is not None and im.size[0] > 0)
+
+        dummy_menu = pystray.Menu(pystray.MenuItem(t("menu_quit"), lambda _i, _m: None))
+        dummy_icon = pystray.Icon(APP_ID, tray_icons.get("on"), t("app_title"), dummy_menu)
+        check("tray icon constructible", dummy_icon is not None)
+
+        docs = resolve_docs_dir()
+        check("docs zh bundled", (docs / "zh" / "setup.md").is_file() and (docs / "zh" / "setup.md").stat().st_size > 400)
+        check("docs en bundled", (docs / "en" / "setup.md").is_file() and (docs / "en" / "setup.md").stat().st_size > 400)
+        check("mutex name valid", mutex_name_is_valid(APP_ID, mutex_name=SINGLE_INSTANCE_NAME))
+
+        failed = [name for name, ok in checks if not ok]
+        detail = "PASS" if not failed else "FAIL missing=" + ",".join(failed)
+    except Exception as exc:
+        detail = f"FAIL {type(exc).__name__}: {exc}"
+
+    line = f"{APP_ID} release v{VERSION}: {detail}\n"
+    _write_diag_log("release.log", line)
+    print(line, end="")
+    return 0 if detail == "PASS" else 1
+
+
+# ---------------- 托盘常驻应用 ----------------
+
+
+class SwitchPanelApp:
+    """主应用协调器：主线程跑 pystray，唯一专用 UI 线程持隐藏 Tk 根。"""
+
+    def __init__(self, *, log: Callable[..., None], open_log_dir: Callable[[], None], start_minimized: bool = False) -> None:
+        self.log = log
+        self.open_log_dir = open_log_dir
+        self.start_minimized = start_minimized
+        self.docs_dir = resolve_docs_dir()
+
+        self.cfg = load_app_config(CONFIG_PATH, on_error=lambda e: self.log("config load error:", e))
+        i18n.init(str(self.cfg.get("language") or "auto"))
+
+        self.token_store = TokenStore(TOKEN_PATH)
+        self.manager = SwitchManager(
+            self.cfg,
+            state_path=STATE_PATH,
+            config_path=CONFIG_PATH,
+            log=self.log,
+        )
+        mcp_cfg = self.cfg.get("mcp") or {}
+        self.mcp_server = McpHttpServer(
+            self.manager,
+            port=int(mcp_cfg.get("port", DEFAULT_MCP_PORT)),
+            auth_enabled=bool(mcp_cfg.get("auth_enabled", False)),
+            token_store=self.token_store,
+            runtime_path=RUNTIME_PATH,
+            docs_dir=self.docs_dir,
+            on_status_change=lambda _s: self._on_backend_changed(),
+            log=self.log,
+        )
+        self.tunnel_manager = TunnelManager(
+            local_port_getter=lambda: int(self.mcp_server.status_snapshot().get("port", DEFAULT_MCP_PORT)),
+            on_change=lambda _s: self._on_backend_changed(),
+            log=self.log,
+        )
+        self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
+
+        self.stop_event = threading.Event()
+        self.shutdown_lock = threading.Lock()
+        self.shutdown_started = threading.Event()
+        self.tray_loop_ended = threading.Event()
+        self.update_lock = threading.Lock()
+        self.update_launched = False
+
+        self.tray_icon: Any = None
+        self.menu_sig = MenuSignature(
+            rebuild=self._rebuild_tray_menu,
+            menu_is_open=menu_is_open,
+            log=self.log,
+        )
+
+        # 唯一专用 Tk UI 线程状态
+        self._ui_q: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._ui_ready = threading.Event()
+        self._ui_thread: threading.Thread | None = None
+        self._ui_root: Any = None
+        self._panel_win: Any = None
+        self._panel_canvas: Any = None
+        self._panel_img_item: Any = None
+        self._panel_photo: Any = None
+        self._panel_hover: str | None = None
+        self._panel_scale: float = get_system_dpi_scale()
+        self._port_menu_win: Any = None
+        self._settings_win: Any = None
+
+        self.manager.add_listener(lambda _snap: self._on_backend_changed())
+
+    # ---------------- UI 线程封送 ----------------
+
+    def _start_ui_thread(self) -> None:
+        if self._ui_thread is not None and self._ui_thread.is_alive():
+            return
+        self._ui_ready.clear()
+        self._ui_thread = threading.Thread(target=self._ui_thread_main, name="tk-ui-host", daemon=True)
+        self._ui_thread.start()
+        self._ui_ready.wait(timeout=10.0)
+
+    def _ui_thread_main(self) -> None:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+        self._ui_root = root
+        self._ui_ready.set()
+
+        def _pump() -> None:
+            while True:
+                try:
+                    fn = self._ui_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn()
+                except Exception as exc:
+                    self.log("ui task error:", exc)
+            try:
+                if root.winfo_exists():
+                    root.after(40, _pump)
+            except Exception:
+                pass
+
+        root.after(40, _pump)
+        try:
+            root.mainloop()
+        except Exception as exc:
+            self.log("tk mainloop ended:", exc)
+        finally:
+            self._ui_root = None
+
+    def ui_post(self, fn: Callable[[], None]) -> None:
+        if self._ui_root is None:
+            self._start_ui_thread()
+        self._ui_q.put(fn)
+
+    def ui_call(self, fn: Callable[[], Any]) -> Any:
+        """在唯一 Tk 线程同步执行（不设固定业务超时，供模态更新与退出对话框使用）。"""
+        if self._ui_root is None:
+            self._start_ui_thread()
+        if threading.current_thread() is self._ui_thread:
+            return fn()
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def _run() -> None:
+            try:
+                box["value"] = fn()
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done.set()
+
+        self._ui_q.put(_run)
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    # ---------------- 托盘与状态同步 ----------------
+
+    def _current_tray_state_key(self) -> str:
+        snap = self.manager.get_snapshot()
+        return tray_state_key(str(snap.get("status", "unknown")), self.tunnel_manager.any_online())
+
+    def _sync_tray_icon(self) -> None:
+        if self.tray_icon is None:
+            return
+        try:
+            tray_icons.set_state(self._current_tray_state_key())
+        except Exception as exc:
+            self.log("tray icon sync failed:", exc)
+
+    def _menu_signature(self) -> tuple[Any, ...]:
+        snap = self.manager.get_snapshot()
+        tun = self.tunnel_manager.summary()
+        return (
+            i18n.current_lang(),
+            bool(snap.get("busy")),
+            bool(snap.get("manual_lock")),
+            str(snap.get("status")),
+            tuple((item["key"], item["connected"], item["name"]) for item in tun["items"]),
+            int(self.cfg.get("tunnel_probe_interval_sec", 60)),
+            bool(autostart.is_autostart_enabled()),
+            update_helper.update_ready(),
+        )
+
+    def _refresh_tray_menu(self, force: bool = False) -> None:
+        if self.tray_icon is None:
+            return
+        if force:
+            self.menu_sig._last = None
+        self.menu_sig.update(self._menu_signature())
+
+    def _rebuild_tray_menu(self) -> None:
+        if self.tray_icon is None:
+            return
+        self.tray_icon.menu = self.build_menu()
+        try:
+            self.tray_icon.update_menu()
+        except Exception:
+            pass
+
+    def _on_backend_changed(self) -> None:
+        self._sync_tray_icon()
+        self._refresh_tray_menu()
+        if self._panel_win is not None:
+            self.ui_post(self._render_panel_only)
+
+    def notify(self, message: str) -> None:
+        self.log("notify:", message)
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.notify(message, t("app_title"))
+            except Exception:
+                pass
+
+    # ---------------- 快捷控制面板（仅在 UI 线程调用） ----------------
+
+    def _ensure_panel_window(self) -> None:
+        import tkinter as tk
+        import panel_render
+
+        if self._panel_win is not None:
+            try:
+                if self._panel_win.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+
+        scale = get_system_dpi_scale()
+        self._panel_scale = scale
+        w, h = panel_render.panel_size(scale)
+
+        win = tk.Toplevel(self._ui_root)
+        win.title(t("app_title"))
+        win.configure(bg="#0a0e14")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", self._hide_panel)
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        win.update_idletasks()
+        apply_dark_titlebar(win)
+        apply_window_icon(win)
+        win.after(200, lambda: apply_window_icon(win))
+
+        cv = tk.Canvas(win, width=w, height=h, highlightthickness=0, bg="#0a0e14")
+        cv.pack(fill="both", expand=True)
+        item = cv.create_image(0, 0, anchor="nw")
+        cv.bind("<Button-1>", self._on_panel_click)
+        cv.bind("<Motion>", self._on_panel_motion)
+        cv.bind("<Leave>", self._on_panel_leave)
+
+        self._panel_win = win
+        self._panel_canvas = cv
+        self._panel_img_item = item
+        self._render_panel_only()
+
+    def _render_panel_only(self) -> None:
+        """只重绘面板 Canvas，绝不触碰托盘图标（杜绝 hover 闪烁与托盘句柄抖动）。"""
+        from PIL import ImageTk
+        import panel_render
+
+        if self._panel_canvas is None or self._panel_win is None:
+            return
+        try:
+            if not self._panel_win.winfo_exists():
+                return
+        except Exception:
+            return
+
+        snap = self.manager.get_snapshot()
+        drv_key = f"driver_{snap.get('driver', 'serial_ch340_4b')}"
+        drv_name = t(drv_key) if drv_key in i18n.TABLES.get(i18n.current_lang(), {}) else str(snap.get("driver", ""))
+        msg = snap.get("busy_detail") if snap.get("busy") else (snap.get("error_message") or "")
+        img = panel_render.render_panel(
+            status=str(snap.get("status", "unknown")),
+            port=str(snap.get("endpoint") or ""),
+            driver_name=drv_name,
+            device_name=str(snap.get("name") or t("panel_title")),
+            last_rx=str(snap.get("last_rx") or "—"),
+            last_cmd=str(snap.get("last_cmd") or "—"),
+            last_source=str(snap.get("last_source") or ""),
+            cooldown_s=float(snap.get("cooldown_remaining_s") or 0.0),
+            mcp_info=self.mcp_server.status_snapshot(),
+            tunnel_info=self.tunnel_manager.summary(),
+            manual_lock=bool(snap.get("manual_lock", False)),
+            message=msg,
+            busy=bool(snap.get("busy", False)),
+            hover=self._panel_hover,
+            scale=self._panel_scale,
+        )
+        self._panel_photo = ImageTk.PhotoImage(img, master=self._panel_win)
+        self._panel_canvas.itemconfig(self._panel_img_item, image=self._panel_photo)
+        self._panel_win.title(t("app_title"))
+
+    def _hide_panel(self) -> None:
+        self._close_port_menu()
+        if self._panel_win is not None:
+            try:
+                self._panel_win.withdraw()
+            except Exception:
+                pass
+
+    def _show_panel(self) -> None:
+        self._ensure_panel_window()
+        self._render_panel_only()
+        try:
+            self._panel_win.deiconify()
+            self._panel_win.lift()
+            self._panel_win.attributes("-topmost", True)
+            self._panel_win.after(250, lambda: self._panel_win.attributes("-topmost", False))
+            self._panel_win.focus_force()
+        except Exception:
+            pass
+
+    def _toggle_panel(self) -> None:
+        if self._panel_win is not None:
+            try:
+                if self._panel_win.winfo_exists() and self._panel_win.state() != "withdrawn":
+                    self._hide_panel()
+                    return
+            except Exception:
+                pass
+        self._show_panel()
+
+    def _close_port_menu(self) -> None:
+        win = self._port_menu_win
+        self._port_menu_win = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+    def _open_port_menu(self) -> None:
+        """端口下拉弹窗：单弹窗互斥、唯一行高单源、屏底边界钳制、Esc 关闭与悬浮高亮。"""
+        import tkinter as tk
+        from PIL import ImageTk
+        import panel_render
+
+        if self.manager.get_snapshot().get("busy"):
+            return
+        self._close_port_menu()
+        ports = self.manager.list_serial_candidates()
+        current_port = str(self.manager.get_snapshot().get("endpoint") or "")
+        scale = self._panel_scale
+
+        img = panel_render.render_port_menu(ports, current_port, scale=scale, hover_idx=-1)
+        top = tk.Toplevel(self._panel_win)
+        top.overrideredirect(True)
+        top.configure(bg="#0a0e14")
+        self._port_menu_win = top
+
+        btn_x1, btn_y1, _btn_x2, btn_y2 = panel_render.button_rect("port", scale)
+        screen_w = top.winfo_screenwidth()
+        screen_h = top.winfo_screenheight()
+        x = self._panel_win.winfo_rootx() + btn_x1
+        y_below = self._panel_win.winfo_rooty() + btn_y2 + 4
+        if y_below + img.height <= screen_h - 12:
+            y = y_below
+        else:
+            y = max(8, self._panel_win.winfo_rooty() + btn_y1 - img.height - 4)
+        x = max(8, min(x, screen_w - img.width - 8))
+        top.geometry(f"{img.width}x{img.height}+{x}+{y}")
+
+        cv = tk.Canvas(top, width=img.width, height=img.height, highlightthickness=0, bg="#0a0e14")
+        cv.pack()
+        ph = ImageTk.PhotoImage(img, master=top)
+        item = cv.create_image(0, 0, anchor="nw", image=ph)
+        cv._photo = ph
+        state = {"hover": -1}
+
+        def _redraw(hidx: int) -> None:
+            if hidx == state["hover"]:
+                return
+            state["hover"] = hidx
+            nimg = panel_render.render_port_menu(ports, current_port, scale=scale, hover_idx=hidx)
+            nph = ImageTk.PhotoImage(nimg, master=top)
+            cv.itemconfig(item, image=nph)
+            cv._photo = nph
+
+        def _on_motion(evt: Any) -> None:
+            _redraw(panel_render.port_menu_hit_index(evt.y, len(ports), scale))
+
+        def _on_click(evt: Any) -> None:
+            idx = panel_render.port_menu_hit_index(evt.y, len(ports), scale)
+            self._close_port_menu()
+            if 0 <= idx < len(ports):
+                self.manager.set_active_serial_port(ports[idx], persist=True)
+                self._dispatch_action("status", source="gui")
+
+        cv.bind("<Motion>", _on_motion)
+        cv.bind("<Leave>", lambda _e: _redraw(-1))
+        cv.bind("<Button-1>", _on_click)
+        top.bind("<Escape>", lambda _e: self._close_port_menu())
+        top.bind("<FocusOut>", lambda _e: self._close_port_menu())
+        top.after(40, top.focus_force)
+
+    def _on_panel_click(self, event: Any) -> None:
+        import panel_render
+
+        name = panel_render.hit_test(event.x, event.y, self._panel_scale)
+        if name == "on":
+            self._dispatch_action("on", source="gui")
+        elif name == "off":
+            self._dispatch_action("off", source="gui")
+        elif name == "refresh":
+            self._dispatch_action("status", source="gui")
+        elif name == "port":
+            self._open_port_menu()
+        elif name == "probe":
+            self._dispatch_probe()
+        elif name == "lock":
+            self.manager.set_manual_lock(not self.manager.is_manual_locked(), persist=True)
+        elif name == "settings":
+            self._open_settings()
+
+    def _on_panel_motion(self, event: Any) -> None:
+        import panel_render
+
+        name = panel_render.hit_test(event.x, event.y, self._panel_scale)
+        if name != self._panel_hover:
+            self._panel_hover = name
+            self._render_panel_only()
+
+    def _on_panel_leave(self, _event: Any) -> None:
+        if self._panel_hover is not None:
+            self._panel_hover = None
+            self._render_panel_only()
+
+    # ---------------- 设置窗口与业务动作 ----------------
+
+    def _open_settings(self) -> None:
+        from settings_ui import SettingsWindow
+
+        if self._settings_win is not None:
+            try:
+                if self._settings_win.win.winfo_exists():
+                    self._settings_win.focus()
+                    return
+            except Exception:
+                pass
+        self._settings_win = SettingsWindow(
+            self._ui_root,
+            manager=self.manager,
+            mcp_server=self.mcp_server,
+            tunnel_manager=self.tunnel_manager,
+            token_store=self.token_store,
+            autostart_api=autostart,
+            docs_dir=self.docs_dir,
+            on_config_saved=self._on_config_saved,
+            on_language_changed=self._change_language,
+            on_check_update=self.check_update_async,
+            on_download_update=self.download_and_update_async,
+            on_open_logs=self.open_log_dir,
+            on_ui_post=self.ui_post,
+            on_apply_icon=apply_window_icon,
+            on_closed=lambda: setattr(self, "_settings_win", None),
+        )
+        self._settings_win.focus()
+
+    def _on_config_saved(self, new_cfg: dict[str, Any]) -> None:
+        self.cfg = self.manager.update_config(new_cfg, persist=True)
+        self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
+        self._on_backend_changed()
+
+    def _change_language(self, lang: str) -> None:
+        i18n.init(lang)
+        self.cfg["language"] = lang
+        save_app_config(CONFIG_PATH, self.cfg)
+        self._refresh_tray_menu(force=True)
+        self.ui_post(self._rebuild_open_windows_after_lang)
+
+    def _rebuild_open_windows_after_lang(self) -> None:
+        if self._panel_win is not None:
+            self._render_panel_only()
+        if self._settings_win is not None:
+            self._settings_win.close()
+            self._open_settings()
+
+    def _dispatch_action(self, action: str, *, source: str = "gui", wait_s: float = 12.0) -> None:
+        if self.manager.get_snapshot().get("busy"):
+            return
+
+        def _work() -> None:
+            self.manager.execute(action, auto_wait=True, wait_s=wait_s, source=source)
+
+        threading.Thread(target=_work, name=f"switch-{action}", daemon=True).start()
+
+    def _dispatch_probe(self) -> None:
+        if self.manager.get_snapshot().get("busy"):
+            return
+
+        def _work() -> None:
+            self.manager.probe_serial_ports(source="gui")
+
+        threading.Thread(target=_work, name="switch-probe", daemon=True).start()
+
+    # ---------------- 在线更新 ----------------
+
+    def check_update_async(self) -> None:
+        """统一走 template.update_ui.run_check_flow（在 check 闭包内传 force=True）。"""
+        lang = i18n.current_lang()
+
+        def _check() -> dict[str, Any]:
+            return update_helper.check_update(VERSION, force=True, lang=lang)
+
+        update_ui.run_check_flow(
+            _check,
+            self.notify,
+            VERSION,
+            lang=lang,
+            on_result=lambda _res: self._refresh_tray_menu(force=True),
+            log=self.log,
+        )
+
+    def _launch_pending_update_once(self) -> bool:
+        if self.update_launched:
+            return True
+        if not update_helper.pending_cmd():
+            return False
+        ok = update_helper.launch_pending_cmd(log=self.log)
+        if ok:
+            self.update_launched = True
+        return ok
+
+    def download_and_update_async(self) -> None:
+        if not update_helper.is_frozen_install():
+            self.notify(t("msg_update_not_frozen"))
+            return
+        stuck, info = self.manager.has_active_stuck_pid()
+        if stuck and info is not None:
+            self.notify(t("msg_update_blocked_stuck", port=info.get("port") or "--", pid=info.get("pid")))
+            return
+        if not self.update_lock.acquire(blocking=False):
+            self.notify(t("msg_update_busy"))
+            return
+
+        def _work() -> None:
+            try:
+                lang = i18n.current_lang()
+                latest = update_helper.update_ready()
+                if not latest:
+                    res = update_helper.check_update(VERSION, force=True, lang=lang)
+                    if res.get("error"):
+                        self.notify(t("msg_update_failed", detail=res["error"]))
+                        return
+                    if not res.get("newer"):
+                        self.notify(t("msg_update_no_new"))
+                        return
+                    latest = res.get("latest")
+
+                def _download(progress: Any) -> str:
+                    return update_helper.download_and_prepare(
+                        latest,
+                        str(APP_DIR),
+                        str(UPDATE_DIR),
+                        log=self.log,
+                        backup_dir=str(BACKUP_DIR),
+                        progress=progress,
+                        require_frozen=True,
+                        lang=lang,
+                    )
+
+                decision = self.ui_call(
+                    lambda: update_ui.run_download_dialog(
+                        _download,
+                        lang=lang,
+                        app_name=t("app_title"),
+                        parent=self._ui_root,
+                        log=self.log,
+                        icon=resolve_dialog_icon(),
+                    )
+                )
+                if decision == "apply":
+                    self.shutdown(stop_tunnels=False)
+            except Exception as exc:
+                self.log("update flow failed:", exc)
+                self.notify(t("msg_update_failed", detail=str(exc)))
+            finally:
+                self.update_lock.release()
+
+        threading.Thread(target=_work, name="app-update", daemon=True).start()
+
+    # ---------------- 托盘菜单与退出 ----------------
+
+    def _set_probe_interval(self, seconds: int) -> None:
+        self.cfg["tunnel_probe_interval_sec"] = int(seconds)
+        save_app_config(CONFIG_PATH, self.cfg)
+        self._refresh_tray_menu(force=True)
+
+    def _toggle_autostart(self) -> None:
+        try:
+            autostart.set_autostart(not autostart.is_autostart_enabled())
+        except Exception as exc:
+            self.log("autostart toggle failed:", exc)
+        self._refresh_tray_menu(force=True)
+
+    def _on_tray_quit(self) -> None:
+        def _work() -> None:
+            if self.shutdown_started.is_set():
+                return
+            init_stop = bool(self.cfg.get("quit_stop_tunnels", False))
+
+            def _persist_cb(val: bool) -> None:
+                self.cfg["quit_stop_tunnels"] = bool(val)
+                try:
+                    save_app_config(CONFIG_PATH, self.cfg)
+                except Exception as exc:
+                    self.log("persist quit_stop_tunnels failed:", exc)
+
+            try:
+                choice = self.ui_call(
+                    lambda: confirm_quit_dialog(
+                        t("app_title"),
+                        checkbox_text=t("quit_checkbox_tunnels"),
+                        checked_init=init_stop,
+                        parent=self._ui_root,
+                        on_change=_persist_cb,
+                        title=t("quit_title"),
+                        body_text=t("quit_body"),
+                        confirm_text=t("quit_confirm"),
+                        cancel_text=t("quit_cancel"),
+                    )
+                )
+            except Exception as exc:
+                self.log("confirm_quit_dialog failed (fail-open keep tunnels):", exc)
+                self.shutdown(stop_tunnels=False)
+                return
+
+            if not choice.get("go"):
+                return
+            self.shutdown(stop_tunnels=bool(choice.get("stop_service", False)))
+
+        threading.Thread(target=_work, name="tray-quit-confirm", daemon=True).start()
+
+    def build_menu(self) -> Any:
+        import pystray
+
+        snap = self.manager.get_snapshot()
+        busy = bool(snap.get("busy", False))
+        tun = self.tunnel_manager.summary()
+        interval = int(self.cfg.get("tunnel_probe_interval_sec", 60))
+        latest = update_helper.update_ready()
+
+        tunnel_items: list[Any] = []
+        if not tun["items"]:
+            tunnel_items.append(pystray.MenuItem(t("menu_tunnel_empty"), None, enabled=False))
+        else:
+            for item in tun["items"]:
+                st_txt = t("menu_tunnel_online") if item["connected"] else t("menu_tunnel_offline")
+                raw_t = next((x for x in (self.cfg.get("targets") or []) if x.get("name") == item["name"] and x.get("host") == item["host"]), item)
+                if item["connected"]:
+                    cb = (lambda _i, _m, _t=raw_t: threading.Thread(
+                        target=lambda: self.tunnel_manager.disconnect_target(_t, stop_adopted=True), daemon=True
+                    ).start())
+                else:
+                    cb = (lambda _i, _m, _t=raw_t: threading.Thread(
+                        target=lambda: self.tunnel_manager.connect_target(_t), daemon=True
+                    ).start())
+                tunnel_items.append(pystray.MenuItem(f"{item['name']} · {st_txt}", cb, checked=lambda _m, _c=item["connected"]: _c))
+
+        interval_items = [
+            pystray.MenuItem(
+                t(f"interval_{sec}s"),
+                lambda _i, _m, _s=sec: self._set_probe_interval(_s),
+                checked=lambda _m, _s=sec: interval == _s,
+                radio=True,
+            )
+            for sec in PROBE_INTERVAL_CHOICES
+        ]
+        tunnel_items.extend(
+            [
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    t("menu_tunnel_connect_all"),
+                    lambda _i, _m: threading.Thread(target=self.tunnel_manager.connect_all_enabled, daemon=True).start(),
+                ),
+                pystray.MenuItem(
+                    t("menu_tunnel_disconnect_all"),
+                    lambda _i, _m: threading.Thread(
+                        target=lambda: self.tunnel_manager.disconnect_all(stop_adopted=True), daemon=True
+                    ).start(),
+                ),
+                pystray.MenuItem(t("menu_tunnel_interval"), pystray.Menu(*interval_items)),
+            ]
+        )
+
+        quick_menu = pystray.Menu(
+            pystray.MenuItem(t("menu_on"), lambda _i, _m: self._dispatch_action("on", source="tray"), enabled=lambda _m: not busy),
+            pystray.MenuItem(t("menu_off"), lambda _i, _m: self._dispatch_action("off", source="tray"), enabled=lambda _m: not busy),
+            pystray.MenuItem(t("menu_cycle"), lambda _i, _m: self._dispatch_action("cycle", source="tray", wait_s=12.0), enabled=lambda _m: not busy),
+            pystray.MenuItem(t("menu_refresh"), lambda _i, _m: self._dispatch_action("status", source="tray"), enabled=lambda _m: not busy),
+            pystray.MenuItem(t("menu_probe"), lambda _i, _m: self._dispatch_probe(), enabled=lambda _m: not busy),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                t("menu_manual_lock"),
+                lambda _i, _m: self.manager.set_manual_lock(not self.manager.is_manual_locked(), persist=True),
+                checked=lambda _m: self.manager.is_manual_locked(),
+            ),
+        )
+
+        lang_menu = pystray.Menu(
+            pystray.MenuItem(t("menu_lang_zh"), lambda _i, _m: self._change_language("zh"), checked=lambda _m: i18n.current_lang() == "zh", radio=True),
+            pystray.MenuItem(t("menu_lang_en"), lambda _i, _m: self._change_language("en"), checked=lambda _m: i18n.current_lang() == "en", radio=True),
+        )
+
+        items = [
+            pystray.MenuItem(t("menu_show_panel"), lambda _i, _m: self.ui_post(self._toggle_panel), default=True),
+            pystray.MenuItem(t("menu_settings"), lambda _i, _m: self.ui_post(self._open_settings)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(t("menu_quick_actions"), quick_menu),
+            pystray.MenuItem(t("menu_tunnels"), pystray.Menu(*tunnel_items)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(t("menu_language"), lang_menu),
+            pystray.MenuItem(t("menu_autostart"), lambda _i, _m: self._toggle_autostart(), checked=lambda _m: autostart.is_autostart_enabled()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(t("menu_check_update"), lambda _i, _m: self.check_update_async()),
+        ]
+        if latest:
+            items.append(
+                pystray.MenuItem(
+                    t("menu_download_update", version=latest),
+                    lambda _i, _m: self.download_and_update_async(),
+                )
+            )
+        items.extend(
+            [
+                pystray.MenuItem(t("menu_open_logs"), lambda _i, _m: self.open_log_dir()),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(t("menu_quit"), lambda _i, _m: self._on_tray_quit()),
+            ]
+        )
+        return pystray.Menu(*items)
+
+    def shutdown(self, *, stop_tunnels: bool = False) -> None:
+        with self.shutdown_lock:
+            if self.shutdown_started.is_set():
+                return
+            self.shutdown_started.set()
+
+        failsafe = threading.Timer(SHUTDOWN_FORCE_TIMEOUT, lambda: os._exit(0))
+        failsafe.daemon = True
+        failsafe.start()
+
+        self.log(f"shutdown started (stop_tunnels={stop_tunnels})")
+        self.stop_event.set()
+        self.manager.request_stop()
+
+        try:
+            self.mcp_server.stop()
+        except Exception as exc:
+            self.log("mcp stop error:", exc)
+
+        if stop_tunnels:
+            try:
+                self.tunnel_manager.disconnect_all(stop_adopted=True)
+            except Exception as exc:
+                self.log("tunnel disconnect error:", exc)
+
+        self._launch_pending_update_once()
+
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception as exc:
+                self.log("tray stop error:", exc)
+
+        self.tray_loop_ended.wait(timeout=0.6)
+        if self._ui_root is not None:
+            def _destroy_tk() -> None:
+                try:
+                    if self._ui_root is not None:
+                        self._ui_root.destroy()
+                except Exception:
+                    pass
+                os._exit(0)
+
+            self.ui_post(_destroy_tk)
+
+    # ---------------- 后台循环 ----------------
+
+    def _request_watch_loop(self) -> None:
+        """1s 节拍监视 quit.request（优先）与 show.request；--quit 强制 stop_tunnels=False。"""
+        while not self.stop_event.wait(1.0):
+            quit_hit = False
+            try:
+                if QUIT_REQUEST_PATH.exists():
+                    QUIT_REQUEST_PATH.unlink()
+                    quit_hit = True
+            except OSError as exc:
+                self.log("quit.request read error:", exc)
+                continue
+            if quit_hit:
+                self.log("quit requested via --quit")
+                self.shutdown(stop_tunnels=False)
+                return
+            consume_show_request(SHOW_REQUEST_PATH, lambda: self.ui_post(self._show_panel), log=self.log)
+            self.menu_sig.flush_deferred()
+
+    def _tunnel_monitor_loop(self) -> None:
+        if self.cfg.get("start_tunnels_on_launch"):
+            self.tunnel_manager.connect_all_enabled()
+        while not self.stop_event.is_set():
+            interval = max(10, int(self.cfg.get("tunnel_probe_interval_sec", 60)))
+            if self.stop_event.wait(interval):
+                return
+            self.tunnel_manager.probe_and_heal_once()
+
+    def _startup_update_check(self) -> None:
+        if self.stop_event.wait(4.0):
+            return
+        res = update_helper.check_update(VERSION, force=False, lang=i18n.current_lang())
+        if res.get("newer"):
+            self._refresh_tray_menu(force=True)
+
+    # ---------------- 启动入口 ----------------
+
+    def run(self, *, prev_update_note: str = "") -> int:
+        import pystray
+
+        tray_icons.init()
+        if (self.cfg.get("mcp") or {}).get("enabled", True):
+            self.mcp_server.start()
+
+        initial_key = self._current_tray_state_key()
+        self.tray_icon = pystray.Icon(
+            APP_ID,
+            tray_icons.get(initial_key),
+            t("app_title"),
+            self.build_menu(),
+        )
+        tray_icons.bind(self.tray_icon, initial_key)
+        self._start_ui_thread()
+
+        def _setup(icon: Any) -> None:
+            icon.visible = True
+            self.log(f"tray icon visible (initial_state={initial_key})")
+            threading.Thread(target=self._request_watch_loop, name="request-watch", daemon=True).start()
+            threading.Thread(target=self._tunnel_monitor_loop, name="tunnel-monitor", daemon=True).start()
+            threading.Thread(target=self._startup_update_check, name="startup-update", daemon=True).start()
+
+            if prev_update_note:
+                self.notify(prev_update_note)
+
+            # 仅对已记住端口的活动设备静默刷新一次，绝不自动探测其他 COM 口
+            active_snap = self.manager.get_snapshot()
+            active_port = str((active_snap.get("options") or {}).get("port") or "").strip()
+            if active_port:
+                self._dispatch_action("status", source="startup")
+            if not self.start_minimized:
+                self.ui_post(self._show_panel)
+
+        self.tray_loop_ended.clear()
+        try:
+            self.tray_icon.run(setup=_setup)
+        finally:
+            self.tray_loop_ended.set()
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _LOG_FN, _OPEN_LOG_DIR_FN
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    enable_dpi_awareness()
+    set_app_user_model_id()
+    utf8_diag_streams()
+
+    # 无头诊断与控制分支（全部在单实例锁与防删句柄之前执行）
+    if "--version" in args:
+        print(f"{APP_ID} {VERSION}")
+        return 0
+    if "--make-icon" in args:
+        return cmd_make_icon(args)
+    if "--quit" in args:
+        return cmd_quit()
+    if "--smoke" in args:
+        return cmd_smoke()
+    if "--ui-check" in args:
+        return cmd_ui_check()
+    if "--release" in args:
+        return cmd_release_check()
+
+    # 严格启动时序：播种配置与日志 → 单实例守卫 → 清理陈旧 show.request → 防删句柄 → 自启自愈 → 清扫暂存
+    seed_config()
+    _LOG_FN, _OPEN_LOG_DIR_FN = log_kit.make_logger(LOG_DIR)
+
+    if not acquire_single_instance(APP_ID, mutex_name=SINGLE_INSTANCE_NAME, log=_LOG_FN):
+        request_show_existing(USER_DATA_DIR, log=_LOG_FN)
+        return 0
+
+    _LOG_FN(f"startup {APP_NAME} v{VERSION} (pid {os.getpid()})")
+    _LOG_FN(f"data root: {USER_DATA_DIR}")
+    _LOG_FN(f"config   : {CONFIG_PATH}")
+
+    clear_stale_show_request(USER_DATA_DIR, log=_LOG_FN)
+    hold_exe_delete_guard(log=_LOG_FN)
+    autostart.migrate_autostart(log=_LOG_FN)
+    temp_kit.sweep(log=_LOG_FN)
+    update_helper.sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])
+    prev_update_note = update_helper.pop_failed_update_note(str(UPDATE_DIR), log=_LOG_FN)
+
+    app = SwitchPanelApp(
+        log=_LOG_FN,
+        open_log_dir=_OPEN_LOG_DIR_FN,
+        start_minimized="--minimized" in args,
+    )
+    return app.run(prev_update_note=prev_update_note)
+
+
+if __name__ == "__main__":
+    rc = 0
+    try:
+        rc = main()
+    except Exception as exc:
+        rc = 2
+        detail = traceback.format_exc()
+        try:
+            _LOG_FN("fatal startup error:\n" + detail)
+        except Exception:
+            pass
+        try:
+            temp_kit.write_crash_log("startup", detail, directory=LOG_DIR / "crash")
+        except Exception:
+            pass
+        headless = {"--version", "--make-icon", "--quit", "--smoke", "--ui-check", "--release"}
+        if not headless.intersection(sys.argv[1:]) and os.name == "nt":
+            try:
+                ctypes.windll.user32.MessageBoxW(0, f"{APP_NAME} 启动失败：\n{exc}", APP_NAME, 0x10)
+            except Exception:
+                pass
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+        if sys.stderr is not None:
+            sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(rc)

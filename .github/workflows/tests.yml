@@ -1,0 +1,74 @@
+name: tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Prepare isolated test directories
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path "${{ runner.temp }}" "usb-switch-panel-test-data"
+          $scratchDir = Join-Path "${{ runner.temp }}" "usb-switch-panel-test-scratch"
+          New-Item -ItemType Directory -Force -Path $dataDir, $scratchDir | Out-Null
+          "USB_SWITCH_PANEL_DATA_DIR=$dataDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "USB_SWITCH_PANEL_SCRATCH_DIR=$scratchDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile check
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem src -Recurse -Filter '*.py' | Where-Object { $_.FullName -notmatch '\\src\\template\\' }
+          python -m py_compile ($files | ForEach-Object { $_.FullName })
+
+      - name: Temp-dir check self-verification
+        run: python tests/temp_gate_selfcheck.py
+
+      - name: Temp-dir leak check - baseline
+        run: python tests/temp_gate.py --save
+
+      - name: Run all test suites (tests/test_*.py)
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($f in (Get-ChildItem -Path tests -Filter 'test_*.py' | Sort-Object Name)) {
+            Write-Host "=== Running $($f.Name) ==="
+            python $f.FullName
+            if ($LASTEXITCODE -ne 0) {
+              $failed += $f.Name
+            }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Error ("Failed suites: " + ($failed -join ', '))
+            exit 1
+          }
+
+      - name: Local OTA acceptance (template ota_test)
+        run: python src/template/ota_test/run_local_ota_test.py --app-id usb-switch-panel
+
+      - name: Temp-dir leak check - verify (new entries = 0)
+        run: python tests/temp_gate.py
+
+      - name: Release config template carries no local data
+        run: python scripts/make_release_config.py "${{ runner.temp }}\config.json"
