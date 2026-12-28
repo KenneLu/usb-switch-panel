@@ -40,17 +40,20 @@ If Bearer Token authentication is enabled, include the token header. The token i
 }
 ```
 
-## 3. Linux VM Setup (SSH Reverse Tunnel)
+## 3. Linux VM Setup (OpenSSH Reverse Tunnel)
 
-1. Open **Settings -> VM Tunnels**, add a target with username, host, SSH port, optional private key path, and remote port (`22380` by default), save it, and click **Connect Now**.
-2. If your private key uses a passphrase, load it into Windows OpenSSH Agent first with `ssh-add <key-path>`, because background `ssh` runs non-interactively with `BatchMode=yes`.
-3. Verify tunnel reachability inside the VM:
+VM reverse tunnels use the **Windows OpenSSH** toolchain (`ssh.exe` / `ssh-add.exe`, reading `~/.ssh/` private keys and `~/.ssh/config`; PuTTY is not required).
+
+1. **Auto-Discover (Recommended)**: Open **Settings -> VM Tunnels** (or tray **VM Tunnels -> Discover Local SSH Hosts…**) and click **Discover SSH Hosts…**. The tool parses your local OpenSSH `~/.ssh/config` (filtering wildcards and common Git hosts), lets you run an optional passwordless SSH reachability test, and imports selected targets in one click (default remote port `22380`).
+2. **Manual Entry**: Alternatively click **+ Add** in **Settings -> VM Tunnels** and fill in username, host, SSH port, optional private key path (leave blank to use default `~/.ssh` keys or OpenSSH Agent), and remote port.
+3. **Passphrase-Protected Keys**: Because background `ssh` runs non-interactively with `BatchMode=yes`, load passphrase keys into Windows OpenSSH Agent first via `ssh-add <key-path>`.
+4. Verify tunnel reachability inside the VM:
 
 ```bash
 curl -sf http://127.0.0.1:22380/healthz
 ```
 
-4. Configure your VM MCP client to use the forwarded port (or click **Copy VM MCP Config** in Settings):
+5. Configure your VM MCP client to use the forwarded port (or click **Copy VM MCP Config** in Settings):
 
 ```json
 {

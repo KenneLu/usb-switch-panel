@@ -9,7 +9,7 @@ import icon_pipeline as _ip
 
 APP_ID = "usb-switch-panel"
 APP_NAME = "USB 开关面板"
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 
 REPO_OWNER = "KenneLu"
 REPO_NAME = "usb-switch-panel"

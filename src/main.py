@@ -27,7 +27,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable
 
-from template import config_kit, log_kit, temp_kit, update_ui
+from template import config_kit, log_kit, temp_kit, tunnel_ui, update_ui
 from template.appconfig import APP_ID, APP_NAME, EXE_NAME, VERSION
 from template.autostart import autostart
 from template.i18n import i18n
@@ -718,6 +718,8 @@ class SwitchPanelApp:
         self.tunnel_manager = TunnelManager(
             local_port_getter=lambda: int(self.mcp_server.status_snapshot().get("port", DEFAULT_MCP_PORT)),
             on_change=lambda _s: self._on_backend_changed(),
+            on_transition=self._on_tunnel_transition,
+            lang=i18n.current_lang(),
             log=self.log,
         )
         self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
@@ -809,13 +811,15 @@ class SwitchPanelApp:
 
     def _menu_signature(self) -> tuple[Any, ...]:
         snap = self.manager.get_snapshot()
-        tun = self.tunnel_manager.summary()
         return (
             i18n.current_lang(),
             bool(snap.get("busy")),
             str(snap.get("status")),
-            tuple((item["key"], item["connected"], item["name"]) for item in tun["items"]),
-            int(self.cfg.get("tunnel_probe_interval_sec", 60)),
+            tunnel_ui.menu_signature_part(
+                self.tunnel_manager,
+                auto_connect=bool(self.cfg.get("start_tunnels_on_launch", False)),
+                probe_interval=int(self.cfg.get("tunnel_probe_interval_sec", 60)),
+            ),
             bool(autostart.is_autostart_enabled()),
             update_helper.update_ready(),
         )
@@ -836,11 +840,33 @@ class SwitchPanelApp:
         except Exception:
             pass
 
+    def _on_tunnel_transition(self, target: dict[str, Any], connected: bool, detail: str) -> None:
+        name = str(target.get("name") or target.get("host") or "VM")
+        host = str(target.get("host") or "")
+        self.log(
+            f"tunnel transition: name={name} host={host} state={'connected' if connected else 'disconnected'}"
+            + (f" detail={detail}" if detail else "")
+        )
+        if not self.shutdown_started.is_set() and not self.stop_event.is_set():
+            msg_key = "msg_tunnel_connected" if connected else "msg_tunnel_disconnected"
+            self.notify(t(msg_key, name=name))
+
+    def _refresh_settings_tunnel_status(self) -> None:
+        sw = self._settings_win
+        if sw is not None:
+            try:
+                if sw.win.winfo_exists():
+                    sw.refresh_tunnel_status()
+            except Exception:
+                pass
+
     def _on_backend_changed(self) -> None:
         self._sync_tray_icon()
         self._refresh_tray_menu()
         if self._panel_win is not None:
             self.ui_post(self._render_panel_only)
+        if self._settings_win is not None:
+            self.ui_post(self._refresh_settings_tunnel_status)
 
     def _is_settings_open(self) -> bool:
         sw = self._settings_win
@@ -1190,12 +1216,14 @@ class SwitchPanelApp:
         )
         self._help_win.focus()
 
-    def _open_settings(self) -> None:
+    def _open_settings(self, tab: int = 0) -> None:
         from settings_ui import SettingsWindow
 
         if self._settings_win is not None:
             try:
                 if self._settings_win.win.winfo_exists():
+                    if tab:
+                        self._settings_win.select_tab(tab)
                     self._settings_win.focus()
                     return
             except Exception:
@@ -1217,8 +1245,19 @@ class SwitchPanelApp:
             on_ui_post=self.ui_post,
             on_apply_icon=apply_window_icon,
             on_closed=lambda: setattr(self, "_settings_win", None),
+            initial_tab=tab,
         )
         self._settings_win.focus()
+
+    def _open_discover_ssh_hosts(self) -> None:
+        self._open_settings(2)
+        sw = self._settings_win
+        if sw is not None:
+            try:
+                if sw.win.winfo_exists():
+                    sw.open_tunnel_discover_dialog()
+            except Exception as exc:
+                self.log("open discover ssh hosts failed:", exc)
 
     def _sync_help_port(self) -> None:
         hw = self._help_win
@@ -1233,6 +1272,10 @@ class SwitchPanelApp:
     def _on_config_saved(self, new_cfg: dict[str, Any]) -> None:
         self.cfg = self.manager.update_config(new_cfg, persist=True)
         self.tunnel_manager.sync_targets(self.cfg.get("targets") or [])
+        if hasattr(self.tunnel_manager, "seed_wanted"):
+            self.tunnel_manager.seed_wanted(bool(self.cfg.get("start_tunnels_on_launch", False)))
+        if hasattr(self.tunnel_manager, "wake"):
+            self.tunnel_manager.wake()
         self._on_backend_changed()
         if self._help_win is not None:
             self.ui_post(self._sync_help_port)
@@ -1240,6 +1283,8 @@ class SwitchPanelApp:
     def _change_language(self, lang: str) -> None:
         i18n.init(lang)
         self.cfg["language"] = lang
+        if hasattr(self.tunnel_manager, "set_language"):
+            self.tunnel_manager.set_language(lang)
         save_app_config(self.config_path, self.cfg)
         self._refresh_tray_menu(force=True)
         self.ui_post(self._rebuild_open_windows_after_lang)
@@ -1449,8 +1494,23 @@ class SwitchPanelApp:
 
     def _set_probe_interval(self, seconds: int) -> None:
         self.cfg["tunnel_probe_interval_sec"] = int(seconds)
-        save_app_config(self.config_path, self.cfg)
+        self.cfg = self.manager.update_config(self.cfg, persist=True)
+        if hasattr(self.tunnel_manager, "wake"):
+            self.tunnel_manager.wake()
         self._refresh_tray_menu(force=True)
+        if self._settings_win is not None:
+            self.ui_post(self._refresh_settings_tunnel_status)
+
+    def _toggle_start_tunnels_on_launch(self, enabled: bool) -> None:
+        self.cfg["start_tunnels_on_launch"] = bool(enabled)
+        self.cfg = self.manager.update_config(self.cfg, persist=True)
+        if hasattr(self.tunnel_manager, "seed_wanted"):
+            self.tunnel_manager.seed_wanted(bool(enabled))
+        if hasattr(self.tunnel_manager, "wake"):
+            self.tunnel_manager.wake()
+        self._refresh_tray_menu(force=True)
+        if self._settings_win is not None:
+            self.ui_post(self._refresh_settings_tunnel_status)
 
     def _toggle_autostart(self) -> None:
         try:
@@ -1500,94 +1560,24 @@ class SwitchPanelApp:
     def build_menu(self) -> Any:
         import pystray
 
-        tun = self.tunnel_manager.summary()
         latest = update_helper.update_ready()
-
-        # pystray.MenuItem 严格要求 action 位置参数数 <= 2，checked/enabled 参数数 <= 1；
-        # 循环内全部使用闭包工厂函数，杜绝带默认值的 3 参 lambda 触发 ValueError。
-        def _make_tunnel_action(target_cfg: dict[str, Any], connected: bool):
-            def _action(_icon: Any, _item: Any) -> None:
-                if connected:
-                    threading.Thread(
-                        target=lambda: self.tunnel_manager.disconnect_target(target_cfg, stop_adopted=True),
-                        daemon=True,
-                    ).start()
-                else:
-                    threading.Thread(
-                        target=lambda: self.tunnel_manager.connect_target(target_cfg),
-                        daemon=True,
-                    ).start()
-
-            return _action
-
-        def _make_checked_const(flag: bool):
-            def _checked(_item: Any) -> bool:
-                return flag
-
-            return _checked
-
-        def _make_interval_action(seconds: int):
-            def _action(_icon: Any, _item: Any) -> None:
-                self._set_probe_interval(seconds)
-
-            return _action
-
-        def _make_interval_checked(seconds: int):
-            def _checked(_item: Any) -> bool:
-                return int(self.cfg.get("tunnel_probe_interval_sec", 60)) == seconds
-
-            return _checked
 
         def _not_busy(_item: Any) -> bool:
             return not bool(self.manager.get_snapshot().get("busy", False))
 
-        tunnel_items: list[Any] = []
-        if not tun["items"]:
-            tunnel_items.append(pystray.MenuItem(t("menu_tunnel_empty"), None, enabled=False))
-        else:
-            for item in tun["items"]:
-                is_conn = bool(item.get("connected", False))
-                st_txt = t("menu_tunnel_online") if is_conn else t("menu_tunnel_offline")
-                raw_t = next(
-                    (
-                        x
-                        for x in (self.cfg.get("targets") or [])
-                        if x.get("name") == item["name"] and x.get("host") == item["host"]
-                    ),
-                    item,
-                )
-                tunnel_items.append(
-                    pystray.MenuItem(
-                        f"{item['name']} · {st_txt}",
-                        _make_tunnel_action(raw_t, is_conn),
-                        checked=_make_checked_const(is_conn),
-                    )
-                )
-
-        interval_items = [
-            pystray.MenuItem(
-                t(f"interval_{sec}s"),
-                _make_interval_action(sec),
-                checked=_make_interval_checked(sec),
-                radio=True,
-            )
-            for sec in PROBE_INTERVAL_CHOICES
-        ]
-        tunnel_items.extend(
-            [
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem(
-                    t("menu_tunnel_connect_all"),
-                    lambda _i, _m: threading.Thread(target=self.tunnel_manager.connect_all_enabled, daemon=True).start(),
-                ),
-                pystray.MenuItem(
-                    t("menu_tunnel_disconnect_all"),
-                    lambda _i, _m: threading.Thread(
-                        target=lambda: self.tunnel_manager.disconnect_all(stop_adopted=True), daemon=True
-                    ).start(),
-                ),
-                pystray.MenuItem(t("menu_tunnel_interval"), pystray.Menu(*interval_items)),
-            ]
+        tunnel_items = tunnel_ui.build_tunnel_menu_items(
+            pystray_mod=pystray,
+            tunnel_manager=self.tunnel_manager,
+            get_targets=lambda: (self.cfg.get("targets") or []),
+            get_auto_connect=lambda: bool(self.cfg.get("start_tunnels_on_launch", False)),
+            on_toggle_auto_connect=self._toggle_start_tunnels_on_launch,
+            get_probe_interval=lambda: int(self.cfg.get("tunnel_probe_interval_sec", 60)),
+            on_set_probe_interval=self._set_probe_interval,
+            on_discover_hosts=lambda: self.ui_post(self._open_discover_ssh_hosts),
+            on_open_settings=lambda: self.ui_post(lambda: self._open_settings(2)),
+            on_notify=self.notify,
+            lang=i18n.current_lang(),
+            interval_choices=PROBE_INTERVAL_CHOICES,
         )
 
         quick_menu = pystray.Menu(
@@ -1645,6 +1635,8 @@ class SwitchPanelApp:
 
         self.log(f"shutdown started (stop_tunnels={stop_tunnels})")
         self.stop_event.set()
+        if hasattr(self.tunnel_manager, "wake"):
+            self.tunnel_manager.wake()
         self.manager.request_stop()
 
         try:
@@ -1703,13 +1695,12 @@ class SwitchPanelApp:
             self.menu_sig.flush_deferred()
 
     def _tunnel_monitor_loop(self) -> None:
-        if self.cfg.get("start_tunnels_on_launch"):
-            self.tunnel_manager.connect_all_enabled()
-        while not self.stop_event.is_set():
-            interval = max(10, int(self.cfg.get("tunnel_probe_interval_sec", 60)))
-            if self.stop_event.wait(interval):
-                return
-            self.tunnel_manager.probe_and_heal_once()
+        self.tunnel_manager.run_monitor_loop(
+            self.stop_event,
+            interval_getter=lambda: int(self.cfg.get("tunnel_probe_interval_sec", 60)),
+            auto_connect_getter=lambda: bool(self.cfg.get("start_tunnels_on_launch", False)),
+            initial_wait_local_s=3.0,
+        )
 
     def _startup_update_check(self) -> None:
         if self.stop_event.wait(4.0):

@@ -195,6 +195,49 @@ class TestTunnelManager(unittest.TestCase):
         self.assertFalse(unrelated_tunnel.terminated)
         self.assertEqual(tm.summary()["items"], [])
 
+    def test_probe_first_monitor_loop_auto_adopts_and_notifies_once(self) -> None:
+        import tempfile
+        import threading
+        import time
+
+        transitions: list[tuple[str, bool]] = []
+        probed = threading.Event()
+
+        def _remote(_t, _lp):
+            probed.set()
+            return True
+
+        with tempfile.TemporaryDirectory(prefix="usp-tunnel-key-") as td:
+            sample_key = str(Path(td) / "id_ed25519")
+            tm = TunnelManager(
+                local_port_getter=lambda: 23380,
+                local_health_fn=lambda _p: True,
+                remote_probe_fn=_remote,
+                scan_keys_fn=lambda: [sample_key],
+                on_transition=lambda t, conn, _d: transitions.append((t["name"], conn)),
+            )
+            tm.sync_targets([self.target])
+            stop = threading.Event()
+            thr = threading.Thread(
+                target=tm.run_monitor_loop,
+                args=(stop,),
+                kwargs={"interval_getter": lambda: 300, "auto_connect_getter": lambda: False, "initial_wait_local_s": 0.5},
+                daemon=True,
+            )
+            thr.start()
+            try:
+                self.assertTrue(probed.wait(timeout=3.0))
+                deadline = time.monotonic() + 2.0
+                while not tm.any_online() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(tm.any_online())
+                self.assertTrue(tm.summary()["items"][0]["has_key"])
+                self.assertEqual(transitions, [("LabVM", True)])
+            finally:
+                stop.set()
+                tm.wake()
+                thr.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

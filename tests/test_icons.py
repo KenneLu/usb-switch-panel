@@ -119,6 +119,24 @@ class TestIcons(unittest.TestCase):
                 self.assertEqual(len(files), 5, f"state={key} expected 5 sizes")
                 for fp in files:
                     self.assertTrue(Path(fp).is_file())
+            # 16px/64px 隧道在线帧：背景底色必须与无角标态一致（防止状态闭包误传退化为橙底），且 16px 亮黄像素 >= 10 px
+            from PIL import Image
+            from icon_pipeline import STATUS_COLORS
+            for st in STATUS_KEYS:
+                p16 = Path(td) / "resources" / "icons" / f"{st}_tunnel" / "16.png"
+                p64 = Path(td) / "resources" / "icons" / f"{st}_tunnel" / "64.png"
+                with Image.open(p16) as im16:
+                    self.assertGreaterEqual(
+                        len(_yellow_pixels(im16)),
+                        10,
+                        f"16px {st}_tunnel badge too weak ({len(_yellow_pixels(im16))} px)",
+                    )
+                with Image.open(p64) as im64:
+                    # 左上角内部区域 (10, 10) 必须是对应状态的底色
+                    r, g, b, a = im64.getpixel((10, 10))
+                    er, eg, eb = STATUS_COLORS[st]
+                    self.assertGreater(a, 240)
+                    self.assertLessEqual(abs(r - er) + abs(g - eg) + abs(b - eb), 15, f"{st}_tunnel bg color mismatch: {(r, g, b)} vs {(er, eg, eb)}")
 
 
 if __name__ == "__main__":

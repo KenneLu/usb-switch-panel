@@ -257,6 +257,7 @@ class SettingsWindow:
         on_ui_post: Callable[[Callable[[], None]], None] | None = None,
         on_apply_icon: Callable[[tk.Misc], None] | None = None,
         on_closed: Callable[[], None] | None = None,
+        initial_tab: int = 0,
     ) -> None:
         self.parent = parent
         self.manager = manager
@@ -318,6 +319,26 @@ class SettingsWindow:
         self._refresh_mcp_view()
         self._refresh_targets_list()
         self._refresh_general_view()
+        if initial_tab:
+            self.select_tab(initial_tab)
+
+    def select_tab(self, index: int) -> None:
+        try:
+            idx = max(0, min(int(index), len(self.notebook.tabs()) - 1))
+            self.notebook.select(idx)
+        except tk.TclError:
+            pass
+
+    def refresh_tunnel_status(self) -> None:
+        """非侵入式刷新 VM 隧道状态表与常规页开关，不覆盖用户表单输入草稿。"""
+        if hasattr(self, "tunnel_tab") and self.tunnel_tab is not None:
+            self.tunnel_tab.refresh_status_only()
+        try:
+            self.cfg = self.manager.get_config()
+            if hasattr(self, "auto_tunnels_var"):
+                self.auto_tunnels_var.set(bool(self.cfg.get("start_tunnels_on_launch", False)))
+        except Exception:
+            pass
 
     def focus(self) -> None:
         try:
@@ -773,192 +794,55 @@ class SettingsWindow:
         )
         self._fallback_help_win.focus()
 
-    # ---------------- Tab 3: VM 隧道 ----------------
+    # ---------------- Tab 3: VM 隧道（复用 template.tunnel_ui.TunnelTabFrame） ----------------
 
     def _build_tunnels_tab(self) -> None:
-        root = self.tab_tunnels
-        root.columnconfigure(1, weight=1)
-        root.rowconfigure(0, weight=1)
+        from template.tunnel_ui import TunnelTabFrame
 
-        left = ttk.Frame(root)
-        left.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
-        ttk.Label(left, text=t("lbl_target_list")).pack(anchor="w")
-        self.target_listbox = tk.Listbox(left, width=24, height=15, exportselection=False)
-        self.target_listbox.pack(fill="y", expand=True, pady=(4, 6))
-        self.target_listbox.bind("<<ListboxSelect>>", self._on_target_select)
-
-        lbtns = ttk.Frame(left)
-        lbtns.pack(fill="x")
-        ttk.Button(lbtns, text=t("btn_add_target"), command=self._add_target).pack(side="left", padx=(0, 4))
-        ttk.Button(lbtns, text=t("btn_delete_target"), command=self._delete_target).pack(side="left")
-
-        form = ttk.Frame(root)
-        form.grid(row=0, column=1, sticky="nsew")
-        form.columnconfigure(1, weight=1)
-
-        self.t_name_var = tk.StringVar()
-        self.t_user_var = tk.StringVar()
-        self.t_host_var = tk.StringVar()
-        self.t_ssh_port_var = tk.StringVar(value="22")
-        self.t_remote_port_var = tk.StringVar(value=str(DEFAULT_REMOTE_PORT))
-        self.t_key_var = tk.StringVar()
-        self.t_enabled_var = tk.BooleanVar(value=True)
-
-        rows = [
-            (t("lbl_target_name"), ttk.Entry(form, textvariable=self.t_name_var)),
-            (t("lbl_target_user"), ttk.Entry(form, textvariable=self.t_user_var)),
-            (t("lbl_target_host"), ttk.Entry(form, textvariable=self.t_host_var)),
-            (t("lbl_target_ssh_port"), ttk.Entry(form, textvariable=self.t_ssh_port_var)),
-            (t("lbl_target_remote_port"), ttk.Entry(form, textvariable=self.t_remote_port_var)),
-        ]
-        for idx, (lbl, widget) in enumerate(rows):
-            ttk.Label(form, text=lbl).grid(row=idx, column=0, sticky="w", pady=4, padx=(0, 8))
-            widget.grid(row=idx, column=1, sticky="ew", pady=4)
-
-        key_row = ttk.Frame(form)
-        key_row.grid(row=len(rows), column=1, sticky="ew", pady=4)
-        key_row.columnconfigure(0, weight=1)
-        ttk.Label(form, text=t("lbl_target_key")).grid(row=len(rows), column=0, sticky="w", pady=4, padx=(0, 8))
-        ttk.Entry(key_row, textvariable=self.t_key_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(key_row, text=t("btn_browse_key"), command=self._browse_key).grid(row=0, column=1)
-
-        ttk.Checkbutton(form, text=t("lbl_target_enabled"), variable=self.t_enabled_var).grid(
-            row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(6, 4)
+        self.tunnel_tab = TunnelTabFrame(
+            self.tab_tunnels,
+            tunnel_manager=self.tunnel_manager,
+            get_targets=lambda: (self.manager.get_config().get("targets") or []),
+            on_save_targets=self._save_tunnel_targets,
+            default_remote_port=DEFAULT_REMOTE_PORT,
+            get_auto_connect=lambda: bool(self.manager.get_config().get("start_tunnels_on_launch", False)),
+            on_set_auto_connect=self._on_tunnel_auto_connect_changed,
+            get_probe_interval=lambda: int(self.manager.get_config().get("tunnel_probe_interval_sec", 60)),
+            on_set_probe_interval=self._on_tunnel_probe_interval_changed,
+            on_status=self._set_status,
+            on_ui_post=self._post_ui,
+            on_apply_icon=self.on_apply_icon,
+            lang=current_lang(),
         )
-        ttk.Label(form, text=t("lbl_key_passphrase_hint"), wraplength=430, foreground="#64748b").grid(
-            row=len(rows) + 2, column=0, columnspan=2, sticky="w", pady=(2, 8)
-        )
+        self.tunnel_tab.pack(fill="both", expand=True)
 
-        actions = ttk.Frame(form)
-        actions.grid(row=len(rows) + 3, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Button(actions, text=t("btn_save_target"), command=self._save_target).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text=t("btn_connect_target"), command=self._connect_selected_target).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text=t("btn_disconnect_target"), command=self._disconnect_selected_target).pack(side="left")
+    def open_tunnel_discover_dialog(self) -> None:
+        self.select_tab(2)
+        self.focus()
+        if hasattr(self, "tunnel_tab") and self.tunnel_tab is not None:
+            self.tunnel_tab.open_discover_dialog()
+
+    def _save_tunnel_targets(self, new_targets: list[dict[str, Any]]) -> None:
+        self.cfg = self.manager.get_config()
+        self.cfg["targets"] = copy.deepcopy(new_targets)
+        self.on_config_saved(self.cfg)
+
+    def _on_tunnel_auto_connect_changed(self, enabled: bool) -> None:
+        self.cfg = self.manager.get_config()
+        self.cfg["start_tunnels_on_launch"] = bool(enabled)
+        if hasattr(self, "auto_tunnels_var"):
+            self.auto_tunnels_var.set(bool(enabled))
+        self.on_config_saved(self.cfg)
+
+    def _on_tunnel_probe_interval_changed(self, seconds: int) -> None:
+        self.cfg = self.manager.get_config()
+        self.cfg["tunnel_probe_interval_sec"] = int(seconds)
+        self.on_config_saved(self.cfg)
 
     def _refresh_targets_list(self) -> None:
         self.cfg = self.manager.get_config()
-        targets = self.cfg.get("targets") or []
-        summary = self.tunnel_manager.summary()
-        state_by_idx = summary.get("items") or []
-        self.target_listbox.delete(0, tk.END)
-        for idx, item in enumerate(targets):
-            online = state_by_idx[idx]["connected"] if idx < len(state_by_idx) else False
-            badge = "[ON] " if online else "[--] "
-            self.target_listbox.insert(tk.END, f"{badge}{item.get('name') or item.get('host')}")
-        if targets:
-            self.selected_target_idx = max(0, min(self.selected_target_idx, len(targets) - 1))
-            self.target_listbox.selection_set(self.selected_target_idx)
-            self._load_target_into_form(targets[self.selected_target_idx])
-        else:
-            for var in (self.t_name_var, self.t_user_var, self.t_host_var, self.t_key_var):
-                var.set("")
-            self.t_ssh_port_var.set("22")
-            self.t_remote_port_var.set(str(DEFAULT_REMOTE_PORT))
-            self.t_enabled_var.set(True)
-
-    def _load_target_into_form(self, target: dict[str, Any]) -> None:
-        self.t_name_var.set(str(target.get("name") or ""))
-        self.t_user_var.set(str(target.get("user") or ""))
-        self.t_host_var.set(str(target.get("host") or ""))
-        self.t_ssh_port_var.set(str(target.get("port", 22)))
-        self.t_remote_port_var.set(str(target.get("remote_port", DEFAULT_REMOTE_PORT)))
-        self.t_key_var.set(str(target.get("key") or ""))
-        self.t_enabled_var.set(bool(target.get("enabled", True)))
-
-    def _on_target_select(self, _evt: Any = None) -> None:
-        sel = self.target_listbox.curselection()
-        if not sel:
-            return
-        idx = int(sel[0])
-        targets = self.cfg.get("targets") or []
-        if 0 <= idx < len(targets):
-            self.selected_target_idx = idx
-            self._load_target_into_form(targets[idx])
-
-    def _browse_key(self) -> None:
-        chosen = filedialog.askopenfilename(parent=self.win)
-        if chosen:
-            self.t_key_var.set(chosen)
-
-    def _add_target(self) -> None:
-        targets = self.cfg.setdefault("targets", [])
-        n = len(targets) + 1
-        targets.append(
-            {
-                "name": f"VM-{n}",
-                "user": "",
-                "host": "",
-                "port": 22,
-                "key": "",
-                "remote_port": DEFAULT_REMOTE_PORT,
-                "enabled": True,
-            }
-        )
-        self.selected_target_idx = len(targets) - 1
-        self.on_config_saved(self.cfg)
-        self._refresh_targets_list()
-
-    def _save_target(self) -> None:
-        targets = self.cfg.get("targets") or []
-        if not (0 <= self.selected_target_idx < len(targets)):
-            return
-        try:
-            ssh_port = max(1, min(65535, int(self.t_ssh_port_var.get().strip() or 22)))
-            remote_port = max(1, min(65535, int(self.t_remote_port_var.get().strip() or DEFAULT_REMOTE_PORT)))
-        except ValueError as exc:
-            messagebox.showerror(t("settings_title"), str(exc), parent=self.win)
-            return
-        targets[self.selected_target_idx] = {
-            "name": self.t_name_var.get().strip() or f"VM-{self.selected_target_idx + 1}",
-            "user": self.t_user_var.get().strip(),
-            "host": self.t_host_var.get().strip(),
-            "port": ssh_port,
-            "key": self.t_key_var.get().strip(),
-            "remote_port": remote_port,
-            "enabled": bool(self.t_enabled_var.get()),
-        }
-        self.on_config_saved(self.cfg)
-        self._refresh_targets_list()
-        self._set_status(t("msg_saved"))
-
-    def _delete_target(self) -> None:
-        targets = self.cfg.get("targets") or []
-        if 0 <= self.selected_target_idx < len(targets):
-            removed = targets.pop(self.selected_target_idx)
-            self.tunnel_manager.disconnect_target(removed, stop_adopted=False)
-            self.selected_target_idx = max(0, self.selected_target_idx - 1)
-            self.on_config_saved(self.cfg)
-            self._refresh_targets_list()
-            self._set_status(t("msg_saved"))
-
-    def _connect_selected_target(self) -> None:
-        targets = self.cfg.get("targets") or []
-        if not (0 <= self.selected_target_idx < len(targets)):
-            return
-        target = copy.deepcopy(targets[self.selected_target_idx])
-        self._set_status(f"Connecting {target.get('name')}…")
-
-        def _work() -> None:
-            ok, detail = self.tunnel_manager.connect_target(target)
-            msg = t("msg_tunnel_connected", name=target.get("name")) if ok else t(
-                "msg_tunnel_failed", name=target.get("name"), detail=detail
-            )
-            self._post_ui(lambda: (self._refresh_targets_list(), self._set_status(msg)))
-
-        threading.Thread(target=_work, name="settings-connect-tunnel", daemon=True).start()
-
-    def _disconnect_selected_target(self) -> None:
-        targets = self.cfg.get("targets") or []
-        if not (0 <= self.selected_target_idx < len(targets)):
-            return
-        target = copy.deepcopy(targets[self.selected_target_idx])
-
-        def _work() -> None:
-            self.tunnel_manager.disconnect_target(target, stop_adopted=True)
-            msg = t("msg_tunnel_disconnected", name=target.get("name"))
-            self._post_ui(lambda: (self._refresh_targets_list(), self._set_status(msg)))
-
-        threading.Thread(target=_work, name="settings-disconnect-tunnel", daemon=True).start()
+        if hasattr(self, "tunnel_tab") and self.tunnel_tab is not None:
+            self.tunnel_tab.refresh()
 
     # ---------------- Tab 4: 常规与更新 ----------------
 
@@ -1034,6 +918,8 @@ class SettingsWindow:
         self.cfg["start_tunnels_on_launch"] = bool(self.auto_tunnels_var.get())
         self.cfg["quit_stop_tunnels"] = bool(self.quit_stop_tunnels_var.get())
         self.on_config_saved(self.cfg)
+        if hasattr(self, "tunnel_tab") and self.tunnel_tab is not None:
+            self.tunnel_tab.refresh_status_only()
         self._set_status(t("msg_saved"))
 
     def _on_reset_all_clicked(self) -> None:
@@ -1176,4 +1062,6 @@ class SettingsWindow:
             errors.append("devices listbox empty")
         if not self.mcp_port_var.get().strip():
             errors.append("mcp port empty")
+        if hasattr(self, "tunnel_tab") and self.tunnel_tab is not None:
+            errors.extend(self.tunnel_tab.verify_widgets())
         return errors

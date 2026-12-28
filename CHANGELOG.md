@@ -2,6 +2,14 @@
 
 All notable changes to `usb-switch-panel` are documented in this file.
 
+## [1.1.0] - 2026-12-28
+
+### Changed
+- Adopted `diy-tool-kit` `v1.0.1` (`tunnel_kit` 0.4.0, `tunnel_ui` 1.1.0, `icons` 2.2.0) standardized on the **Windows OpenSSH** toolchain (`ssh.exe` / `ssh-add.exe` / `~/.ssh/config` / `~/.ssh`) for unified VM SSH tunnel orchestration, Settings tab, tray submenu, and crisp native-resolution bottom-right yellow tunnel badge.
+- Added **Discover SSH Hosts…** (in Settings -> VM Tunnels and the tray submenu) to parse `~/.ssh/config` (skipping wildcards and Git hosting domains), optionally verify passwordless SSH reachability in parallel, and import connectable targets in one click.
+- Switched the VM tunnel background monitor to probe-first with instant `wake()` re-probing on startup, target save, and auto-connect toggle (auto-adopting existing tunnels immediately without waiting a full probe interval), and added edge-triggered connect/disconnect notifications.
+- Added local `~/.ssh` + OpenSSH Agent key discovery, immediate "Check Now" / "Scan Keys" actions, and direct tray toggling for startup auto-connect.
+
 ## [1.0.3] - 2026-12-26
 
 ### Changed

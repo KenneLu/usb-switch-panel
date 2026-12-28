@@ -1,4 +1,4 @@
-# USB 开关面板（v1.0.3）
+# USB 开关面板（v1.1.0）
 
 [English](README.md) | [使用说明](docs/zh/help.md) | [MCP 接入指南](docs/zh/setup.md) | [更新日志](CHANGELOG.md)
 
@@ -9,7 +9,7 @@
 - **统一控制、按需通信**：仅在操作开关或收到外部请求时短暂打开串口并在完成后立即释放，实时同步托盘图标、桌面面板、Windows 本机 MCP 客户端与 Linux 虚拟机客户端的状态。
 - **可扩展驱动抽象层（`src/drivers/`）**：传输协议无关的 `SwitchDriver` 抽象接口。内置加固版 `serial_ch340_4b` 驱动（9600 8N1 四字节指令、禁用 `FlushFileBuffers`、独立短生命周期工作子进程 5 秒硬超时围栏、带进程创建时间校验的 `stuck_pid` 防 OS PID 复用误判）与离线 `mock` 仿真测试驱动；后续新增 Wi-Fi / 蓝牙开关仅需注册新驱动模块。
 - **内置 Streamable HTTP MCP 服务**：可在设置页随时启用或停用，固定监听 `127.0.0.1:23380`（可配置），强制校验 `Host` / `Origin` / `Content-Type` 与 1 MiB 请求体上限；支持可选 Bearer Token 认证（独立存储于 `mcp.token`，绝不进入 `config.json` 或日志）；提供 `/healthz` 探活与 7 个标准开关工具（`switch_get_policy`、`switch_list_devices`、`switch_status`、`switch_on`、`switch_off`、`switch_toggle`、`switch_cycle`）。
-- **VM 虚拟机 SSH 反向隧道**：复用 `template.tunnel_kit`，将宿主机开关 MCP 安全映射至虚拟机（默认 `127.0.0.1:22380`），具备三层健康探活、指数退避自愈及逐参数精确匹配的有界停止（绝不误杀同机其他 SSH 隧道）。
+- **VM 虚拟机 SSH 反向隧道**：基于 Windows OpenSSH 方案复用 `template.tunnel_kit` 与 `template.tunnel_ui`，支持从 `~/.ssh/config` 一键发现并导入主机（含并发免密连通性探测）、`~/.ssh` 与 OpenSSH Agent 密钥扫描、启动先探后等自动收养、三层健康探活、指数退避自愈及逐参数精确匹配的有界停止（默认 `127.0.0.1:22380`，绝不误杀同机其他 SSH 隧道）。
 - **MCP 专用安全护栏与并发防撞**：非阻塞每物理开关单飞锁（并发写直拒 `BUSY`，写忙期间读自动返回安全缓存快照），并对 MCP 外部调用启用 2 秒状态刷新缓存、5 秒最小间隔、10 秒关后再开间隔、10 分钟 20 次滑动窗口限频（`switch_cycle` 发 `off` 前预检 2 次配额）、跨重启持久化 `switch_state.json` 及设置页一键恢复默认参数；控制面板与托盘手动操作完全不受间隔/次数限制且不消耗 MCP 配额。
 - **完整托盘工具治理**：单实例重复启动静默唤醒面板、开机自启自愈、内置双标签帮助窗口（使用说明 + MCP 与 VM 隧道接入）、中英双语即时切换、临时目录四层清理、`logs/crash/` 独立崩溃日志以及基于 GitHub Releases + SHA-256 校验的三段式在线更新。
 
