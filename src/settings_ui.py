@@ -313,7 +313,13 @@ class SettingsWindow:
 
         footer = ttk.Frame(self.win, padding=(10, 2, 10, 8))
         footer.pack(fill="x")
-        ttk.Label(footer, textvariable=self.status_var, foreground="#2563eb").pack(side="left")
+        ttk.Label(
+            footer,
+            textvariable=self.status_var,
+            foreground="#2563eb",
+            wraplength=720,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True)
 
         self._refresh_devices_list()
         self._refresh_mcp_view()

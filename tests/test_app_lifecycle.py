@@ -363,9 +363,11 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
             orig_quns = app_main._query_windows_notification_state
             orig_flow = app_main.update_ui.run_check_flow
             orig_showinfo = messagebox.showinfo
+            orig_showwarning = messagebox.showwarning
             orig_env = os.environ.get("USB_SWITCH_PANEL_NO_ERROR_DIALOG")
             try:
-                messagebox.showinfo = lambda title, msg, **_kw: shown_dialogs.append((str(title), str(msg))) or "ok"
+                messagebox.showinfo = lambda title, msg, **_kw: shown_dialogs.append(("info", str(title), str(msg))) or "ok"
+                messagebox.showwarning = lambda title, msg, **_kw: shown_dialogs.append(("warn", str(title), str(msg))) or "ok"
 
                 # 1. 气泡异常写日志不吞错 + 回显设置窗状态栏（经 ui_post 投递）
                 app_main._query_windows_notification_state = lambda: 5
@@ -381,15 +383,16 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
                 app_main._query_windows_notification_state = lambda: 2
                 os.environ.pop("USB_SWITCH_PANEL_NO_ERROR_DIALOG", None)
                 bg_tids: list[int] = []
+                dialog_kind = {"kind": "info", "msg": "已是最新版本（1.0.2）"}
 
                 def _threaded_flow(_check, notify_fn, _ver, **kw):
                     on_dialog = kw.get("on_dialog")
 
                     def _bg() -> None:
                         bg_tids.append(threading.get_ident())
-                        delivered = notify_fn("已是最新版本（1.0.2）")
-                        if (not delivered) and callable(on_dialog):
-                            on_dialog("USB 开关面板", "已是最新版本（1.0.2）", "info")
+                        delivered = notify_fn(dialog_kind["msg"])
+                        if (dialog_kind["kind"] == "error" or not delivered) and callable(on_dialog):
+                            on_dialog("USB 开关面板", dialog_kind["msg"], dialog_kind["kind"])
 
                     th = threading.Thread(target=_bg)
                     th.start()
@@ -397,7 +400,7 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
 
                 app_main.update_ui.run_check_flow = _threaded_flow
 
-                # 2a. 设置窗已打开：后台线程不得调用 _is_settings_open；主线程执行 ui_post 回调时检测到设置窗已开 -> 不弹窗
+                # 2a. 设置窗已打开且为非错误态：后台线程不得调用 _is_settings_open；主线程执行 ui_post 回调时检测到设置窗已开 -> 不弹窗
                 is_open_tids.clear()
                 shown_dialogs.clear()
                 ui_queue.clear()
@@ -422,9 +425,22 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
                 while ui_queue:
                     ui_queue.pop(0)()
                 self.assertEqual(is_open_tids, [main_tid])
-                self.assertEqual([m for _, m in shown_dialogs], ["已是最新版本（1.0.2）"])
+                self.assertEqual([m for _, _, m in shown_dialogs], ["已是最新版本（1.0.2）"])
 
-                # 3. 设 USB_SWITCH_PANEL_NO_ERROR_DIALOG=1 或从设置窗触发时绝不弹兜底框
+                # 2c. 错误/限频态即使从设置窗触发且设置窗打开，也必须可见弹窗（防止状态栏裁切或关窗丢失）
+                dialog_kind.update(kind="error", msg="检查更新失败：请求频率受限")
+                is_open_tids.clear()
+                shown_dialogs.clear()
+                ui_queue.clear()
+                app._settings_win = _FakeSettings()
+                app.check_update_async(from_tray=False)
+                self.assertEqual(is_open_tids, [])
+                while ui_queue:
+                    ui_queue.pop(0)()
+                self.assertEqual(is_open_tids, [main_tid])
+                self.assertEqual(shown_dialogs, [("warn", "USB 开关面板", "检查更新失败：请求频率受限")])
+
+                # 3. 设 USB_SWITCH_PANEL_NO_ERROR_DIALOG=1 拦截所有弹窗；非错误态从设置窗触发也不弹窗
                 shown_dialogs.clear()
                 ui_queue.clear()
                 os.environ["USB_SWITCH_PANEL_NO_ERROR_DIALOG"] = "1"
@@ -433,6 +449,7 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
                     ui_queue.pop(0)()
                 self.assertEqual(shown_dialogs, [])
 
+                dialog_kind.update(kind="info", msg="已是最新版本（1.0.2）")
                 os.environ.pop("USB_SWITCH_PANEL_NO_ERROR_DIALOG", None)
                 app.check_update_async(from_tray=False)
                 while ui_queue:
@@ -440,6 +457,7 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
                 self.assertEqual(shown_dialogs, [])
             finally:
                 messagebox.showinfo = orig_showinfo
+                messagebox.showwarning = orig_showwarning
                 app_main._query_windows_notification_state = orig_quns
                 app_main.update_ui.run_check_flow = orig_flow
                 if orig_env is None:

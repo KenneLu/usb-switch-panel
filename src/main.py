@@ -887,18 +887,22 @@ class SwitchPanelApp:
 
     def _show_update_info_fallback(self, message: str, *, title: str | None = None, kind: str = "info") -> None:
         # 严格在唯一 Tk UI 线程内判断设置窗状态，绝不跨线程调用 winfo_exists()
-        if self._is_settings_open():
+        settings_open = self._is_settings_open()
+        if settings_open and kind != "error":
             return
         try:
             from tkinter import messagebox
 
             dlg_title = title or t("update_check_title")
-            if kind == "error":
-                messagebox.showerror(dlg_title, message, parent=self._ui_root)
-            elif kind == "warning":
-                messagebox.showwarning(dlg_title, message, parent=self._ui_root)
+            parent = (
+                self._settings_win.win
+                if (settings_open and self._settings_win is not None)
+                else self._ui_root
+            )
+            if kind in ("error", "warning"):
+                messagebox.showwarning(dlg_title, message, parent=parent)
             else:
-                messagebox.showinfo(dlg_title, message, parent=self._ui_root)
+                messagebox.showinfo(dlg_title, message, parent=parent)
         except Exception as exc:
             self.log("update info fallback failed:", exc)
 
@@ -1412,7 +1416,11 @@ class SwitchPanelApp:
                 "true",
                 "yes",
             )
-            if suppress_dialog or (not from_tray):
+            if suppress_dialog:
+                return
+            # 非错误态（已是最新/有新版）若从设置窗触发则由底部状态条回显，不打扰用户；
+            # 错误/限频态无论从托盘还是设置窗触发，均须给出完整可见提示（防底部单行裁切或关窗丢失）。
+            if (not from_tray) and kind != "error":
                 return
             self.ui_post(lambda t_=title, m_=msg, k_=kind: self._show_update_info_fallback(m_, title=t_, kind=k_))
 
@@ -1454,7 +1462,7 @@ class SwitchPanelApp:
                 lang = i18n.current_lang()
                 latest = update_helper.update_ready()
                 if not latest:
-                    res = update_helper.check_update(VERSION, force=True, lang=lang)
+                    res = update_helper.check_update(VERSION, force=True, lang=lang, log=self.log)
                     if res.get("error"):
                         self.notify(t("msg_update_failed", detail=res["error"]))
                         return
