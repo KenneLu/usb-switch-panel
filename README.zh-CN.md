@@ -1,4 +1,4 @@
-# USB 开关面板（v1.1.0）
+# USB 开关面板（v1.1.1）
 
 [English](README.md) | [使用说明](docs/zh/help.md) | [MCP 接入指南](docs/zh/setup.md) | [更新日志](CHANGELOG.md)
 

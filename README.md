@@ -1,4 +1,4 @@
-# USB Switch Panel (v1.1.0)
+# USB Switch Panel (v1.1.1)
 
 [中文文档](README.zh-CN.md) | [User Guide](docs/en/help.md) | [MCP Setup Guide](docs/en/setup.md) | [Changelog](CHANGELOG.md)
 

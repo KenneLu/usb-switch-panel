@@ -2,10 +2,10 @@
 
 All notable changes to `usb-switch-panel` are documented in this file.
 
-## Unreleased
+## [1.1.1] - 2026-12-29
 
 ### Changed
-- Adopted `diy-tool-kit` `v1.1.1` (`update_helper` 1.8.0, `update_ui` 1.3.0, single-source `package_release.py`, Tier-1 local loopback OTA rehearsal, and `preflight.py`).
+- Adopted `diy-tool-kit` `v1.1.2` (`update_helper` 1.8.0, `update_ui` 1.3.0, single-source `package_release.py`, Tier-1 local loopback OTA rehearsal, and `preflight.py`).
 - Replaced the legacy `count >= 2` tray toast counter in `check_update_async` with native `update_ui 1.3.0` single-flight + `on_dialog` escalation (strictly marshalling `_is_settings_open()` on the Tk UI thread and honoring `USB_SWITCH_PANEL_NO_ERROR_DIALOG`) and forwarded `log=self.log` into `update_helper.check_update`.
 - Switched `.github/workflows/release.yml` and `release.bat` to single-source `package_release.py` (`--layout nested`), Tier-1 OTA rehearsal, PowerShell exit-code guards, and `DIY_TOOL_NO_DIALOG=1` during tests/builds.
 
