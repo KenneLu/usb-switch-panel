@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 20
     env:
       PYTHONUTF8: "1"
+      DIY_TOOL_NO_DIALOG: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,50 +47,33 @@ jobs:
         shell: cmd
         run: build.bat release norun nopause
 
-      - name: Package zip (stable APP_ID/ layout and PE FileVersion gate)
+      - name: Package zip (single-source OTA layout + PE version + SHA-256 gate)
         shell: pwsh
         run: |
           $pkg = "${{ steps.version.outputs.package }}"
           $version = "${{ steps.version.outputs.version }}"
           $appId = "${{ steps.version.outputs.app_id }}"
-          $dir = "release/$pkg"
-          if (-not (Test-Path "$dir/$appId.exe")) { throw "build produced no exe in $dir" }
-
-          $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) "$appId\ota-stage-$pkg"
-          $stage = Join-Path $stageRoot $appId
-          if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
-          New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          try {
-            Copy-Item -Path "$dir/*" -Destination $stage -Recurse -Force
-            $zip = "release/$pkg-windows-x64.zip"
-            Compress-Archive -Path $stage -DestinationPath $zip -Force
-          } finally {
-            if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
-          }
-
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
-          try {
-            $tops = @($archive.Entries | ForEach-Object { ($_.FullName -split '/')[0] } | Sort-Object -Unique)
-            if ($tops.Count -ne 1 -or $tops[0] -ne $appId) {
-              throw "OTA layout gate: zip top-level = [$($tops -join ', ')], expected [$appId]"
-            }
-            if (-not ($archive.Entries | Where-Object { $_.FullName -eq "$appId/$appId.exe" })) {
-              throw "OTA layout gate: $appId/$appId.exe missing from zip"
-            }
-          } finally {
-            $archive.Dispose()
-          }
-
-          $fv = (Get-Item "$dir/$appId.exe").VersionInfo.FileVersion
-          if (-not $fv -or -not ($fv -eq $version -or $fv -eq "$version.0")) {
-            throw "PE version gate: FileVersion='$fv', expected '$version' or '$version.0'"
-          }
-
-          Get-FileHash $zip -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash)  $pkg-windows-x64.zip" } |
-            Set-Content "release/$pkg-windows-x64.zip.sha256"
+          python src/template/build_release/package_release.py `
+            --tool-dir . `
+            --source-dir "release/$pkg" `
+            --output-zip "release/$pkg-windows-x64.zip" `
+            --app-id "$appId" `
+            --version "$version" `
+            --layout nested
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem release | Format-Table Name, Length
+
+      - name: Tier-1 local loopback OTA rehearsal against packaged zip
+        shell: pwsh
+        run: |
+          $pkg = "${{ steps.version.outputs.package }}"
+          $version = "${{ steps.version.outputs.version }}"
+          python src/template/ota_test/run_local_ota_rehearsal.py `
+            --tool-dir . `
+            --zip "release/$pkg-windows-x64.zip" `
+            --version "$version" `
+            --smoke-arg=--smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -111,3 +95,4 @@ jobs:
           $notes = "Windows package: unpack and run ``usb-switch-panel.exe``. See README.md and docs/ for MCP and VM tunnel setup."
           gh release create $tag "release/$pkg-windows-x64.zip" "release/$pkg-windows-x64.zip.sha256" `
             --title "$pkg" --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

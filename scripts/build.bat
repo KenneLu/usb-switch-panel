@@ -10,6 +10,7 @@ setlocal EnableExtensions
 cd /d "%~dp0.."
 
 set "USB_SWITCH_PANEL_DATA_DIR=%CD%\build\test-data"
+set "DIY_TOOL_NO_DIALOG=1"
 
 set RUN_AFTER=1
 set NOPAUSE=
@@ -324,6 +325,7 @@ if defined DROP_DATA_FAILED (
 echo [DONE] release: %FROZEN_EXE%
 set "USB_SWITCH_PANEL_CONFIG="
 set "USB_SWITCH_PANEL_DATA_DIR="
+set "DIY_TOOL_NO_DIALOG="
 if defined RUN_AFTER (
   echo [RUN] starting %APPNAME%.exe ...
   start "" "%FROZEN_EXE%"

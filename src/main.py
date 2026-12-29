@@ -885,14 +885,20 @@ class SwitchPanelApp:
             except Exception:
                 pass
 
-    def _show_update_info_fallback(self, message: str) -> None:
+    def _show_update_info_fallback(self, message: str, *, title: str | None = None, kind: str = "info") -> None:
         # 严格在唯一 Tk UI 线程内判断设置窗状态，绝不跨线程调用 winfo_exists()
         if self._is_settings_open():
             return
         try:
             from tkinter import messagebox
 
-            messagebox.showinfo(t("update_check_title"), message, parent=self._ui_root)
+            dlg_title = title or t("update_check_title")
+            if kind == "error":
+                messagebox.showerror(dlg_title, message, parent=self._ui_root)
+            elif kind == "warning":
+                messagebox.showwarning(dlg_title, message, parent=self._ui_root)
+            else:
+                messagebox.showinfo(dlg_title, message, parent=self._ui_root)
         except Exception as exc:
             self.log("update info fallback failed:", exc)
 
@@ -1394,31 +1400,30 @@ class SwitchPanelApp:
     # ---------------- 在线更新 ----------------
 
     def check_update_async(self, *, from_tray: bool = False) -> None:
-        """统一走 template.update_ui.run_check_flow（在 check 闭包内传 force=True）。"""
+        """统一走 template.update_ui.run_check_flow 1.3.0（单飞、限频/勿扰分级可见兜底）。"""
         lang = i18n.current_lang()
-        notify_state = {"count": 0}
 
         def _check() -> dict[str, Any]:
-            return update_helper.check_update(VERSION, force=True, lang=lang)
+            return update_helper.check_update(VERSION, force=True, lang=lang, log=self.log)
 
-        def _notify_check(msg: str) -> None:
-            notify_state["count"] += 1
-            delivered = self.notify(msg)
-            is_final = notify_state["count"] >= 2
+        def _on_check_dialog(title: str, msg: str, kind: str = "info") -> None:
             suppress_dialog = os.environ.get("USB_SWITCH_PANEL_NO_ERROR_DIALOG", "").strip().lower() in (
                 "1",
                 "true",
                 "yes",
             )
-            if from_tray and is_final and (not delivered) and (not suppress_dialog):
-                self.ui_post(lambda m=msg: self._show_update_info_fallback(m))
+            if suppress_dialog or (not from_tray):
+                return
+            self.ui_post(lambda t_=title, m_=msg, k_=kind: self._show_update_info_fallback(m_, title=t_, kind=k_))
 
         update_ui.run_check_flow(
             _check,
-            _notify_check,
+            self.notify,
             VERSION,
             lang=lang,
+            app_name=t("app_title"),
             on_result=lambda _res: self._refresh_tray_menu(force=True),
+            on_dialog=_on_check_dialog,
             log=self.log,
         )
 
@@ -1705,7 +1710,7 @@ class SwitchPanelApp:
     def _startup_update_check(self) -> None:
         if self.stop_event.wait(4.0):
             return
-        res = update_helper.check_update(VERSION, force=False, lang=i18n.current_lang())
+        res = update_helper.check_update(VERSION, force=False, lang=i18n.current_lang(), log=self.log)
         if res.get("newer"):
             self._refresh_tray_menu(force=True)
 

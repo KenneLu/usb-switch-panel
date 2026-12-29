@@ -376,17 +376,20 @@ class TestAppLifecycleAndHygiene(unittest.TestCase):
                 self.assertEqual(echoed, ["test msg 1"])
                 self.assertTrue(any("tray balloon failed" in ln for ln in logs), logs)
 
-                # 2. 后台线程触发 _notify_check：绝不在后台线程直接调 _is_settings_open()，改由 ui_post 在主 UI 线程拦截
+                # 2. 后台线程触发 on_dialog：绝不在后台线程直接调 _is_settings_open()，改由 ui_post 在主 UI 线程拦截
                 app.tray_icon = type("OkTray", (), {"notify": lambda self, _m, _t: None})()
                 app_main._query_windows_notification_state = lambda: 2
                 os.environ.pop("USB_SWITCH_PANEL_NO_ERROR_DIALOG", None)
                 bg_tids: list[int] = []
 
-                def _threaded_flow(_check, notify_fn, _ver, **_kw):
+                def _threaded_flow(_check, notify_fn, _ver, **kw):
+                    on_dialog = kw.get("on_dialog")
+
                     def _bg() -> None:
                         bg_tids.append(threading.get_ident())
-                        notify_fn("正在检查更新…")
-                        notify_fn("已是最新版本（1.0.2）")
+                        delivered = notify_fn("已是最新版本（1.0.2）")
+                        if (not delivered) and callable(on_dialog):
+                            on_dialog("USB 开关面板", "已是最新版本（1.0.2）", "info")
 
                     th = threading.Thread(target=_bg)
                     th.start()
